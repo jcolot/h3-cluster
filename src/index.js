@@ -1,0 +1,803 @@
+// h3-cluster: H3 cells sorted once, then clustered for any map view, flat
+// (Web Mercator) or globe, without going through all the cells again.
+//
+// Sorted by their base cell and digits (unused digits are 7), the cells of
+// any parent are one contiguous range, found by binary search. Running totals
+// of the cells' centers, as unit vectors, give the sum of any range in O(1).
+//
+// The views are ports of h3o-wasm's PointIndex.clusterView, clusterGlobe and
+// clusterGlobeView: same views, same resolutions, same merges, same output.
+import { decode, each, HI, LO, parse } from './cells.js';
+
+export { cellToLatLng, cluster } from './cells.js';
+
+const EARTH_RADIUS_KM = 6371.007180918475;
+/** Average hexagon edge per resolution, in km (h3o). */
+const EDGE_KM = [1281.2560107413644, 483.0568390711111, 182.51295648916735, 68.97922178775585, 26.07175968017739,
+  9.854090989971207, 3.7245326671400765, 1.4064757626435986, 0.5314140100625567, 0.20078614761193547,
+  0.07586378286883358, 0.02866389748307224, 0.010830187842605124, 0.004092010473292413, 0.001546099657446663,
+  0.0005841686296646656];
+/** Distorted cells and descendants that stick out reach about 1.15 average edges from the center. */
+const CELL_RADIUS = 1.5;
+/** Halfway, in log scale, between a merge radius and the next resolution: 7^(-1/4). */
+const EDGE = 0.6147881529512645;
+/** Extra space clustered around the view, in merge radii. */
+const PADDING = 4;
+/** Highest latitude of a Web Mercator map. */
+const MAX_LAT = 85.05112877980659;
+/** Not worth descending for fewer cells than this. */
+const FEW = 32;
+const DEG = 180 / Math.PI;
+const RAD = Math.PI / 180;
+const P32 = 2 ** 32;
+const NONE = 0;
+const PARTIAL = 1;
+const FULL = 2;
+
+/** Number of keys in a cell of `res`: its digits after `res` take any value. */
+const SPANS = Array.from({ length: 16 }, (_, res) => 2 ** (3 * (15 - res)));
+const span = (res) => SPANS[res];
+
+const vector = new Float64Array(3);
+
+/** Centers of the cells that views test, by cell key: views often test the same ones. */
+const centers = new Map();
+
+/** Center of the cell `prefix` (base cell and digits) at `res`, into `vector`. */
+function center(prefix, res) {
+  const key = (prefix + 1) * span(res) - 1; // unused digits: 7, so the key is unique
+  let at = centers.get(key);
+  if (at === undefined) {
+    const hi = Math.floor(key / P32);
+    decode(0x08000000 + res * 2 ** 20 + hi, key - hi * P32, -1, vector, 0);
+    if (centers.size >= 65536) centers.clear();
+    at = Float64Array.from(vector);
+    centers.set(key, at);
+  }
+  vector.set(at);
+}
+
+/** Writes the cell `prefix` at `res` as words `2m`, `2m + 1` of a BigUint64Array. */
+function writeCell(words, m, prefix, res) {
+  const key = (prefix + 1) * span(res) - 1;
+  const hi = Math.floor(key / P32);
+  words[2 * m + LO] = key - hi * P32;
+  words[2 * m + HI] = 0x08000000 + res * 2 ** 20 + hi;
+}
+
+/** First position in `keys[a..b]` whose key is `x` or more. */
+function lowerBound(keys, a, b, x) {
+  while (a < b) {
+    const m = (a + b) >>> 1;
+    if (keys[m] < x) a = m + 1;
+    else b = m;
+  }
+  return a;
+}
+
+/** Same, when `keys[a] < x` and the answer is probably close to `a`. */
+function gallop(keys, a, b, x) {
+  let step = 1;
+  while (a + step < b && keys[a + step] < x) {
+    a += step;
+    step *= 2;
+  }
+  return lowerBound(keys, a + 1, Math.min(a + step, b), x);
+}
+
+/** `values[index[m]]` for each `m`, as a Float64Array. */
+function gather(values, index) {
+  const out = new Float64Array(index.length);
+  for (let m = 0; m < index.length; m++) out[m] = values[index[m]];
+  return out;
+}
+
+/** Positions in sorted order, from `sortedPairs`, or by `compare`. */
+function sortedPositions(pairs, n, compare) {
+  const out = new Uint32Array(n);
+  for (let m = 0; m < n; m++) out[m] = pairs ? pairs[m] % n : m;
+  return pairs ? out : out.sort(compare);
+}
+
+/** Like Rust's `rem_euclid`. */
+function remEuclid(x, m) {
+  const r = x % m;
+  return r < 0 ? r + m : r;
+}
+
+/** Vertical Web Mercator position, from 0 (north) to 1 (south). */
+function mercatorY(lat) {
+  const sin = Math.sin(Math.min(MAX_LAT, Math.max(-MAX_LAT, lat)) * RAD);
+  return 0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI);
+}
+
+const mercatorLat = (y) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * DEG;
+
+/** Resolution whose cells are about one step smaller than a merge radius of `km`. */
+function resolutionFor(km, finest) {
+  const maxEdge = EDGE * km;
+  for (let res = 0; res <= finest; res++) if (EDGE_KM[res] <= maxEdge) return res;
+  return finest;
+}
+
+/** Number from a view object: finite, or `fallback` if missing. */
+function number(view, key, fallback) {
+  const v = view?.[key];
+  if (v === undefined && fallback !== undefined) return fallback;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError(`view.${key} must be a finite number`);
+  return v;
+}
+
+/**
+ * Clusters before merging, one per cell: the cell (`prefix` at `res`), its
+ * number of input cells, and the sum of their centers.
+ */
+class Candidates {
+  constructor() {
+    /** Whether the candidates came in cell order, as they usually do. */
+    this.inOrder = true;
+    this.prefix = [];
+    this.res = [];
+    this.count = [];
+    this.x = [];
+    this.y = [];
+    this.z = [];
+  }
+
+  add(prefix, res, count, x, y, z) {
+    const last = this.prefix.length - 1;
+    if (last >= 0 && (res < this.res[last] || (res === this.res[last] && prefix < this.prefix[last]))) this.inOrder = false;
+    this.prefix.push(prefix);
+    this.res.push(res);
+    this.count.push(count);
+    this.x.push(x);
+    this.y.push(y);
+    this.z.push(z);
+  }
+
+  /** Indexes of `kept` (ascending), largest first, then in cell order. */
+  order(kept) {
+    const { count, res, prefix } = this;
+    const n = this.count.length;
+    let max = 0;
+    for (const i of kept) max = Math.max(max, count[i]);
+    if (this.inOrder && (max + 1) * n <= 2 ** 53) {
+      // One number per candidate: the sort is numeric, without a callback.
+      const packed = new Float64Array(kept.length);
+      for (let m = 0; m < kept.length; m++) packed[m] = (max - count[kept[m]]) * n + kept[m];
+      packed.sort();
+      const out = new Uint32Array(kept.length);
+      for (let m = 0; m < kept.length; m++) out[m] = packed[m] % n;
+      return out;
+    }
+    return Uint32Array.from(kept).sort((a, b) => count[b] - count[a] || res[a] - res[b] || prefix[a] - prefix[b]);
+  }
+}
+
+/**
+ * Merged clusters, as arrays: what a view returns. Each cluster starts as a
+ * candidate (its `seed`), and absorbs others.
+ */
+class Merged {
+  constructor(candidates) {
+    this.c = candidates;
+    this.seeds = [];
+    this.count = [];
+    this.x = [];
+    this.y = [];
+    this.z = [];
+    this.members = [];
+    this.offsets = [0];
+  }
+
+  start(seed) {
+    const c = this.c;
+    this.seed = seed;
+    this.n = c.count[seed];
+    [this.sx, this.sy, this.sz] = [c.x[seed], c.y[seed], c.z[seed]];
+    this.first = this.members.length;
+    this.members.push(seed);
+  }
+
+  absorb(i) {
+    const c = this.c;
+    this.n += c.count[i];
+    this.sx += c.x[i];
+    this.sy += c.y[i];
+    this.sz += c.z[i];
+    this.members.push(i);
+  }
+
+  /** Keeps the current cluster, or drops it and its members. */
+  end(keep) {
+    if (!keep) {
+      this.members.length = this.first;
+      return;
+    }
+    this.seeds.push(this.seed);
+    this.count.push(this.n);
+    this.x.push(this.sx);
+    this.y.push(this.sy);
+    this.z.push(this.sz);
+    this.offsets.push(this.members.length);
+  }
+
+  output() {
+    const c = this.c;
+    const n = this.seeds.length;
+    const out = {
+      cells: new BigUint64Array(n),
+      counts: Uint32Array.from(this.count),
+      centers: new Float64Array(2 * n),
+      memberCells: new BigUint64Array(this.members.length),
+      memberOffsets: Uint32Array.from(this.offsets),
+    };
+    let words = new Uint32Array(out.cells.buffer);
+    for (let m = 0; m < n; m++) {
+      const s = this.seeds[m];
+      writeCell(words, m, c.prefix[s], c.res[s]);
+      const [x, y, z] = [this.x[m], this.y[m], this.z[m]];
+      out.centers[2 * m] = Math.atan2(z, Math.hypot(x, y)) * DEG;
+      out.centers[2 * m + 1] = Math.atan2(y, x) * DEG;
+    }
+    words = new Uint32Array(out.memberCells.buffer);
+    this.members.forEach((i, m) => writeCell(words, m, c.prefix[i], c.res[i]));
+    return out;
+  }
+}
+
+/** Packs sorted keys and positions in one Float64Array, if they fit. */
+function sortedPairs(keys, n) {
+  let max = 0;
+  for (let i = 0; i < n; i++) max = Math.max(max, keys[i]);
+  if ((max + 1) * n > 2 ** 53) return null;
+  const packed = new Float64Array(n);
+  for (let i = 0; i < n; i++) packed[i] = keys[i] * n + i;
+  return packed.sort();
+}
+
+/** A box on the map. Distances are fractions of the world's width. */
+class Area {
+  constructor(west, width, north, south) {
+    Object.assign(this, { west, width, north, south });
+  }
+
+  /** Distance from the west side, going east. */
+  x(x) {
+    return remEuclid(x - this.west, 1);
+  }
+
+  contains(x, y) {
+    return (this.width >= 1 || this.x(x) <= this.width) && y >= this.north && y <= this.south;
+  }
+}
+
+/** Position on a Web Mercator map of the sum of unit vectors x, y, z. */
+function position(x, y, z, out) {
+  const lat = Math.atan2(z, Math.hypot(x, y)) * DEG;
+  out[0] = (Math.atan2(y, x) * DEG) / 360 + 0.5;
+  out[1] = mercatorY(lat);
+}
+const at = new Float64Array(2);
+
+/** A Web Mercator map. */
+class View {
+  constructor(bounds, zoom, radius) {
+    if ((!Array.isArray(bounds) && !ArrayBuffer.isView(bounds)) || bounds.length !== 4) {
+      throw new TypeError('bounds must be [south, west, north, east]');
+    }
+    const [south, west, north, east] = Array.from(bounds, Number);
+    if (![south, west, north, east].every(Number.isFinite) || south > north) {
+      throw new RangeError('bounds must be [south, west, north, east], with south <= north');
+    }
+    if (!(zoom >= 0 && zoom <= 30)) throw new RangeError('zoom must be between 0 and 30');
+    if (!(Number.isFinite(radius) && radius >= 1)) throw new RangeError('radius must be a number of pixels >= 1');
+
+    this.radius = radius / (256 * 2 ** zoom);
+    const width = (east < west ? remEuclid(east - west, 360) : east - west) / 360;
+    this.bounds = new Area(west / 360 + 0.5, width, mercatorY(north), mercatorY(south));
+    const pad = PADDING * this.radius;
+    const b = this.bounds;
+    this.padded = new Area(b.west - pad, b.width + 2 * pad, b.north - pad, b.south + pad);
+    // Points beyond the map's latitudes are drawn on its edge.
+    this.lats = [
+      this.padded.south < mercatorY(-MAX_LAT) ? mercatorLat(this.padded.south) : -90,
+      this.padded.north > mercatorY(MAX_LAT) ? mercatorLat(this.padded.north) : 90,
+    ];
+  }
+
+  /** Resolution for the clusters, at the latitude whose cosine is `cosLat`. */
+  resolution(cosLat, finest) {
+    cosLat = Math.max(cosLat, Math.cos(MAX_LAT * RAD));
+    return resolutionFor(this.radius * (2 * Math.PI * EARTH_RADIUS_KM * cosLat), finest);
+  }
+
+  /** Compares the padded view with a circle around everything in a cell. */
+  overlap(prefix, res) {
+    center(prefix, res);
+    const [x, y, z] = vector;
+    const latRad = Math.atan2(z, Math.hypot(x, y));
+    const [lat, lng] = [latRad * DEG, Math.atan2(y, x) * DEG];
+    const angle = (CELL_RADIUS * EDGE_KM[res]) / EARTH_RADIUS_KM;
+    const degrees = angle * DEG;
+    const [south, north] = this.lats;
+    if (lat + degrees < south || lat - degrees > north) return NONE;
+    const latInside = lat - degrees >= south && lat + degrees <= north;
+
+    let lngInside;
+    if (this.padded.width >= 1) lngInside = true;
+    else if (Math.abs(lat) + degrees >= 90) lngInside = false; // contains a pole
+    else {
+      const half = Math.asin(Math.sin(angle) / Math.cos(latRad)) / (2 * Math.PI);
+      const dx = this.padded.x(lng / 360 + 0.5 - half);
+      if (dx > this.padded.width && dx + 2 * half < 1) return NONE;
+      lngInside = dx + 2 * half <= this.padded.width;
+    }
+    return latInside && lngInside ? FULL : PARTIAL;
+  }
+
+  /** Merges the candidates by distance on the map, largest first. */
+  merge(c) {
+    const { padded, radius } = this;
+    const kept = [];
+    const xs = [];
+    const ys = [];
+    for (let i = 0; i < c.count.length; i++) {
+      position(c.x[i], c.y[i], c.z[i], at);
+      if (!padded.contains(at[0], at[1])) continue;
+      kept.push(i);
+      xs[i] = padded.x(at[0]);
+      ys[i] = at[1];
+    }
+    const nodes = c.order(kept);
+    const n = nodes.length;
+    const x = new Float64Array(n);
+    const y = new Float64Array(n);
+    for (let m = 0; m < n; m++) [x[m], y[m]] = [xs[nodes[m]], ys[nodes[m]]];
+
+    // Grid of tiles at least as wide as the radius: what can be merged with
+    // a cluster is in the tiles around it. When the view goes around the
+    // world, so does the grid.
+    const around = padded.width >= 1;
+    const columns = Math.max(Math.floor(1 / radius), 1);
+    const last = columns - 1;
+    const rows = new Float64Array(n);
+    const cols = new Float64Array(n);
+    const tiles = new Float64Array(n);
+    for (let m = 0; m < n; m++) {
+      rows[m] = Math.trunc((y[m] - padded.north) / radius);
+      cols[m] = Math.min(Math.trunc(x[m] * columns), last);
+      tiles[m] = rows[m] * columns + cols[m];
+    }
+    // The grid: nodes by tile, then by order. A tile is one number if possible.
+    const pairs = sortedPairs(tiles, n);
+    const grid = sortedPositions(pairs, n, (a, b) => rows[a] - rows[b] || cols[a] - cols[b] || a - b);
+    const gRow = gather(rows, grid);
+    const gCol = gather(cols, grid);
+    const gTile = gather(tiles, grid);
+    const gx = gather(x, grid);
+    const gy = gather(y, grid);
+    /** First grid position at or after the tile `row`, `col`. */
+    const find = (row, col) => {
+      if (pairs) return lowerBound(gTile, 0, n, row * columns + col);
+      let a = 0;
+      let b = n;
+      while (a < b) {
+        const m = (a + b) >>> 1;
+        if (gRow[m] < row || (gRow[m] === row && gCol[m] < col)) a = m + 1;
+        else b = m;
+      }
+      return a;
+    };
+
+    // Squared distances, with Math.hypot (like Rust) only close to the radius.
+    const near2 = radius * radius * (1 - 1e-9);
+    const far2 = radius * radius * (1 + 1e-9);
+    const used = new Uint8Array(n);
+    const out = new Merged(c);
+    for (let seed = 0; seed < n; seed++) {
+      if (used[seed]) continue;
+      used[seed] = 1;
+      out.start(nodes[seed]);
+      const sx = x[seed];
+      const sy = y[seed];
+      const row = rows[seed];
+      const column = cols[seed];
+      let from = Math.max(column - 1, 0);
+      let to = Math.min(column + 1, last);
+      let wrapped = -1;
+      if (around && last >= 3) {
+        if (column === 0) wrapped = last;
+        else if (column === last) wrapped = 0;
+      }
+      if (around && last < 3) [from, to] = [0, last];
+      for (let r = Math.max(row - 1, 0); r <= row + 1; r++) {
+        for (let pass = 0; pass < 2; pass++) {
+          const a = pass === 0 ? from : wrapped;
+          const b = pass === 0 ? to : wrapped;
+          if (a < 0) continue;
+          for (let g = find(r, a); g < n; g++) {
+            if (gRow[g] > r || gCol[g] > b) break;
+            const i = grid[g];
+            if (used[i]) continue;
+            let dx = Math.abs(sx - gx[g]);
+            if (around) dx = Math.min(dx, 1 - dx);
+            const dy = sy - gy[g];
+            const d2 = dx * dx + dy * dy;
+            if (d2 > far2 || (d2 > near2 && Math.hypot(dx, dy) > radius)) continue;
+            used[i] = 1;
+            out.absorb(nodes[i]);
+          }
+        }
+      }
+      position(out.sx, out.sy, out.sz, at);
+      out.end(this.bounds.contains(at[0], at[1]));
+    }
+    return out;
+  }
+}
+
+/** How renderers size their globe, in pixels. */
+const GLOBE_RADIUS = {
+  // MapLibre GL JS 5 and deck.gl's GlobeView: the Web Mercator scale at the center.
+  maplibre: (zoom, stretch) => ((512 * 2 ** zoom) / (2 * Math.PI)) * stretch,
+  // Mapbox GL JS 3: the scale at 45° below zoom 3, at the center from zoom 5,
+  // shifted on maps under 1024 pixels.
+  mapbox: (zoom, stretch, size) => {
+    const shift = Math.log2(Math.min(size, 1024) / 1024);
+    const x = Math.min(Math.max((zoom - 3 - shift) / 2, 0), 1);
+    const t = x * x * (3 - 2 * x);
+    return ((512 * 2 ** zoom) / (2 * Math.PI)) * ((1 - t) * Math.SQRT2 + t * stretch);
+  },
+};
+GLOBE_RADIUS['deck.gl'] = GLOBE_RADIUS.maplibre;
+
+/**
+ * Angle from the center of a globe of radius `globe` to the point seen
+ * `distance` from the center of the screen, by a camera `camera` from the
+ * globe's surface; everything in pixels. Beyond the globe, the horizon.
+ */
+function visibleAngle(globe, camera, distance) {
+  // On screen, the point at angle a is camera * globe * sin(a) /
+  // (camera + globe - globe * cos(a)) from the center.
+  const horizon = Math.acos(globe / (globe + camera));
+  const [a, b] = [camera * globe, distance * globe];
+  const c = distance * (globe + camera);
+  const norm = Math.hypot(a, b);
+  if (c >= norm) return horizon;
+  return Math.min(Math.asin(c / norm) - Math.atan2(b, a), horizon);
+}
+
+/** Squared chord between points of the unit sphere `angle` radians apart. */
+function chord2(angle) {
+  const c = 2 * Math.sin(angle / 2);
+  return c * c;
+}
+
+/** Squared distance between two points. */
+function distance2(ax, ay, az, bx, by, bz) {
+  const [dx, dy, dz] = [ax - bx, ay - by, az - bz];
+  return dx * dx + dy * dy + dz * dz;
+}
+
+/** The circle of the globe that a view shows. Angles are in radians. */
+class Cap {
+  constructor(lat, lng, view, radius) {
+    if (!(Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lng))) {
+      throw new RangeError('lat must be between -90 and 90, lng a number');
+    }
+    if (!(view > 0 && view <= 180)) throw new RangeError('viewRadius must be between 0 and 180 degrees');
+    if (!(radius > 0 && radius <= 180)) throw new RangeError('mergeRadius must be between 0 and 180 degrees');
+    [view, radius] = [view * RAD, radius * RAD];
+    const [la, ln] = [lat * RAD, lng * RAD];
+    this.center = [Math.cos(la) * Math.cos(ln), Math.cos(la) * Math.sin(ln), Math.sin(la)];
+    this.view = view;
+    this.padded = Math.min(view + PADDING * radius, Math.PI);
+    this.radius = radius;
+    // Angles are compared as squared chords, |a - b|² between unit vectors:
+    // with cosines, rounding would decide for distances within ~1e-16 /
+    // (1 - cos) of the limit, a thousandth of a radius of a few meters.
+    this.view2 = chord2(view);
+    this.padded2 = this.padded >= Math.PI ? Infinity : chord2(this.padded);
+    this.radius2 = chord2(radius);
+  }
+
+  /** The cap a globe map shows, with its pixel radius in degrees. */
+  static fromView(view) {
+    if (typeof view !== 'object' || view === null) throw new TypeError('view must be an object');
+    const lat = number(view, 'lat');
+    const lng = number(view, 'lng');
+    const zoom = number(view, 'zoom');
+    const width = number(view, 'width');
+    const height = number(view, 'height');
+    const radius = number(view, 'radius', 40);
+    const fov = number(view, 'fov', 36.87);
+    const renderer = view.renderer ?? 'maplibre';
+    if (!Object.hasOwn(GLOBE_RADIUS, renderer)) throw new TypeError('view.renderer must be "maplibre", "mapbox" or "deck.gl"');
+    if (!(zoom >= -5 && zoom <= 30)) throw new RangeError('view.zoom must be between -5 and 30');
+    if (!(width >= 1 && height >= 1)) throw new RangeError('view.width and view.height must be at least 1 pixel');
+    if (radius < 1) throw new RangeError('view.radius must be a number of pixels >= 1');
+    if (!(fov > 0 && fov < 180)) throw new RangeError('view.fov must be between 0 and 180 degrees');
+
+    const stretch = 1 / Math.cos(Math.min(MAX_LAT, Math.max(-MAX_LAT, lat)) * RAD);
+    const globe = GLOBE_RADIUS[renderer](zoom, stretch, Math.max(width, height));
+    const camera = (0.5 * height) / Math.tan((fov * RAD) / 2);
+    const viewRadius = visibleAngle(globe, camera, Math.hypot(width, height) / 2);
+    const mergeRadius = Math.min(radius / globe, Math.PI);
+    return new Cap(lat, lng, viewRadius * DEG, mergeRadius * DEG);
+  }
+
+  resolution(finest) {
+    return resolutionFor(this.radius * EARTH_RADIUS_KM, finest);
+  }
+
+  overlap(prefix, res) {
+    if (this.padded >= Math.PI) return FULL;
+    center(prefix, res);
+    const [x, y, z] = vector;
+    const [cx, cy, cz] = this.center;
+    const distance = 2 * Math.asin(Math.min(1, Math.sqrt(distance2(x, y, z, cx, cy, cz)) / 2));
+    const reach = (CELL_RADIUS * EDGE_KM[res]) / EARTH_RADIUS_KM;
+    if (distance - reach > this.padded) return NONE;
+    return distance + reach <= this.padded ? FULL : PARTIAL;
+  }
+
+  /** Merges the candidates by distance on the sphere, largest first. */
+  merge(c) {
+    const [cx, cy, cz] = this.center;
+    const kept = [];
+    const ux = [];
+    const uy = [];
+    const uz = [];
+    for (let i = 0; i < c.count.length; i++) {
+      const [x, y, z] = [c.x[i], c.y[i], c.z[i]];
+      const norm = Math.sqrt(x * x + y * y + z * z);
+      if (!(norm > 0)) continue;
+      const [a, b, d] = [x / norm, y / norm, z / norm];
+      if (distance2(a, b, d, cx, cy, cz) > this.padded2) continue;
+      kept.push(i);
+      [ux[i], uy[i], uz[i]] = [a, b, d];
+    }
+    const nodes = c.order(kept);
+    const n = nodes.length;
+    const [x, y, z] = [new Float64Array(n), new Float64Array(n), new Float64Array(n)];
+    for (let m = 0; m < n; m++) [x[m], y[m], z[m]] = [ux[nodes[m]], uy[nodes[m]], uz[nodes[m]]];
+
+    // Boxes of space as wide as the merge distance as a chord: what can be
+    // merged with a cluster is in the 27 boxes around its own. Boxes are at
+    // least 2^-16 wide, so that their numbers are exact.
+    const size = Math.max(Math.sqrt(this.radius2) * (1 + 1e-9), 2 ** -16);
+    const offset = Math.ceil(1 / size) + 1;
+    const side = 2 * offset + 2;
+    const box = (v) => Math.floor(v / size) + offset;
+    const bx = new Float64Array(n);
+    const by = new Float64Array(n);
+    const bz = new Float64Array(n);
+    const keys = new Float64Array(n);
+    for (let m = 0; m < n; m++) {
+      [bx[m], by[m], bz[m]] = [box(x[m]), box(y[m]), box(z[m])];
+      keys[m] = (bx[m] * side + by[m]) * side + bz[m];
+    }
+    const pairs = sortedPairs(keys, n);
+    const grid = sortedPositions(pairs, n, (a, b) => keys[a] - keys[b] || a - b);
+    const gridKeys = gather(keys, grid);
+
+    const used = new Uint8Array(n);
+    const out = new Merged(c);
+    for (let seed = 0; seed < n; seed++) {
+      if (used[seed]) continue;
+      used[seed] = 1;
+      out.start(nodes[seed]);
+      const sx = x[seed];
+      const sy = y[seed];
+      const sz = z[seed];
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const column = ((bx[seed] + dx) * side + by[seed] + dy) * side + bz[seed];
+          for (let g = lowerBound(gridKeys, 0, n, column - 1); g < n && gridKeys[g] <= column + 1; g++) {
+            const i = grid[g];
+            if (used[i] || distance2(sx, sy, sz, x[i], y[i], z[i]) > this.radius2) continue;
+            used[i] = 1;
+            out.absorb(nodes[i]);
+          }
+        }
+      }
+      const norm = Math.sqrt(out.sx * out.sx + out.sy * out.sy + out.sz * out.sz);
+      out.end(norm > 0 && distance2(out.sx / norm, out.sy / norm, out.sz / norm, cx, cy, cz) <= this.view2);
+    }
+    return out;
+  }
+}
+
+export class ClusterIndex {
+  /** Cell keys (base cell and digits), sorted. */
+  #keys;
+  /** Running totals of the cells' centers, 6 numbers per cell, from 0. */
+  #sums;
+
+  /**
+   * @param {BigUint64Array | ArrayLike<string | bigint>} cells H3 cells, of any resolutions.
+   *   Clusters can be at most as fine as the coarsest of them.
+   */
+  constructor(cells) {
+    const n = cells.length;
+    // Key: base cell and digits, the low 52 bits of the cell. Unused digits
+    // are 7, so the key also gives the resolution.
+    const keys = new Float64Array(n);
+    let finest = 15;
+    each(cells, (hi, lo, at) => {
+      finest = Math.min(finest, parse(hi, lo, at));
+      keys[at] = (hi & 0xfffff) * P32 + lo;
+    });
+    keys.sort();
+
+    // Running totals of the centers, as unit vectors. Each total is two
+    // numbers, whose sum is exact to about 1e-32 of it, so that differences
+    // between totals are as precise as sums.
+    const sums = new Float64Array(6 * (n + 1));
+    const total = new Float64Array(6);
+    for (let m = 0; m < n; m++) {
+      const key = keys[m];
+      let res = 15;
+      for (let t = key; res > 0 && t % 8 === 7; t = (t - 7) / 8) res--;
+      const hi = Math.floor(key / P32);
+      decode(0x08000000 + res * 2 ** 20 + hi, key - hi * P32, m, vector, 0);
+      for (let c = 0; c < 3; c++) {
+        const [a, b] = [total[c], vector[c]];
+        const s = a + b;
+        const v = s - a;
+        total[c] = s;
+        total[c + 3] += a - (s - v) + (b - v);
+      }
+      sums.set(total, 6 * (m + 1));
+    }
+    this.#keys = keys;
+    this.#sums = sums;
+    /** Finest resolution that can be clustered: the coarsest of the cells'. */
+    this.resolution = finest;
+  }
+
+  /** Number of cells. */
+  get length() {
+    return this.#keys.length;
+  }
+
+  /** Sum of the centers of the cells from `a` to `b`, component `c`. */
+  #sum(a, b, c) {
+    const s = this.#sums;
+    return s[6 * b + c] - s[6 * a + c] + (s[6 * b + c + 3] - s[6 * a + c + 3]);
+  }
+
+  /** Adds the cell `prefix` at `res`, made of the cells from `a` to `b`. */
+  #add(candidates, prefix, res, a, b) {
+    candidates.add(prefix, res, b - a, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2));
+  }
+
+  /** Calls `fn(prefix, start, end)` for each `res` cell of the cells from `a` to `b`. */
+  #split(a, b, res, fn) {
+    const s = span(res);
+    while (a < b) {
+      const prefix = Math.floor(this.#keys[a] / s);
+      const end = gallop(this.#keys, a, b, (prefix + 1) * s);
+      fn(prefix, a, end);
+      a = end;
+    }
+  }
+
+  /** Ranges of whole `finest` cells that may be in `region`, as [start, end, ...]. */
+  #near(region, finest) {
+    const keys = this.#keys;
+    const ranges = [];
+    const visit = (prefix, res, a, b) => {
+      const s = span(res);
+      a = lowerBound(keys, a, b, prefix * s);
+      b = lowerBound(keys, a, b, (prefix + 1) * s);
+      if (a === b) return;
+      const overlap = region.overlap(prefix, res);
+      if (overlap === NONE) return;
+      if (overlap === PARTIAL && res < finest && b - a > FEW) {
+        for (let d = 0; d < 7; d++) visit(8 * prefix + d, res + 1, a, b);
+      } else ranges.push(a, b);
+    };
+    for (let base = 0; base < 122; base++) visit(base, 0, 0, keys.length);
+    return ranges;
+  }
+
+  #check(res) {
+    if (!Number.isInteger(res) || res < 0 || res > 15) throw new RangeError('res must be an integer from 0 to 15');
+    if (res > this.resolution) throw new RangeError(`resolution ${res} is finer than the index (${this.resolution})`);
+  }
+
+  /**
+   * Groups the cells by their parent at `res`, in ascending cell order.
+   * Each center is the mean of the cells' centers, on the sphere.
+   */
+  cluster(res) {
+    this.#check(res);
+    const c = new Candidates();
+    this.#split(0, this.length, res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
+    const n = c.count.length;
+    const out = { cells: new BigUint64Array(n), counts: Uint32Array.from(c.count), centers: new Float64Array(2 * n) };
+    const words = new Uint32Array(out.cells.buffer);
+    for (let m = 0; m < n; m++) {
+      writeCell(words, m, c.prefix[m], res);
+      out.centers[2 * m] = Math.atan2(c.z[m], Math.hypot(c.x[m], c.y[m])) * DEG;
+      out.centers[2 * m + 1] = Math.atan2(c.y[m], c.x[m]) * DEG;
+    }
+    return out;
+  }
+
+  /**
+   * Clusters what a flat (Web Mercator) map shows, by distance on screen.
+   *
+   * `bounds` is [south, west, north, east] in degrees. It can cross the
+   * antimeridian, as `west > east` or with longitudes beyond 180. `zoom`
+   * assumes a world of 256 pixels at zoom 0, like Leaflet and Google Maps:
+   * add 1 to the zoom of maps with 512-pixel tiles, like MapLibre and Mapbox.
+   *
+   * From the largest to the smallest, each cluster absorbs those within
+   * `radius` pixels (default 40). Clusters are returned in that order, if
+   * their center is inside `bounds`.
+   */
+  clusterView(bounds, zoom, radius = 40) {
+    const view = new View(bounds, zoom, radius);
+    const finest = this.resolution;
+    const coarse = view.resolution(1, finest);
+    const ranges = this.#near(view, coarse);
+    // Mercator stretches cells away from the equator, so they need a finer
+    // resolution there. Each coarse cell picks its own from its first cell.
+    const c = new Candidates();
+    for (let r = 0; r < ranges.length; r += 2) {
+      this.#split(ranges[r], ranges[r + 1], coarse, (_, a, b) => {
+        const sinLat = this.#sum(a, a + 1, 2);
+        const res = view.resolution(Math.sqrt(Math.max(1 - sinLat * sinLat, 0)), finest);
+        this.#split(a, b, res, (prefix, start, end) => this.#add(c, prefix, res, start, end));
+      });
+    }
+    return view.merge(c).output();
+  }
+
+  /**
+   * Clusters what a globe shows, by distance on the sphere.
+   *
+   * The view is the circle of `viewRadius` degrees around `lat`, `lng` (up
+   * to 180: the whole globe). From the largest to the smallest, each cluster
+   * absorbs those within `mergeRadius` degrees, measured along the sphere.
+   * Clusters are returned in that order, if their center is inside the view.
+   */
+  clusterGlobe(lat, lng, viewRadius, mergeRadius) {
+    return this.#cap(new Cap(lat, lng, viewRadius, mergeRadius));
+  }
+
+  /**
+   * Clusters what a globe map shows, with the merge distance in pixels.
+   *
+   * The view is what the map shows when looking straight down at `lat`,
+   * `lng`, at the renderer's `zoom` (512-pixel tiles), on a map of `width` ×
+   * `height` CSS pixels. Tilt and rotation are not taken into account. The
+   * merge distance, `radius` pixels (default 40), is exact at the center of
+   * the map; towards the horizon, the same distance looks shorter.
+   *
+   * `renderer` says how the globe's size depends on the zoom: "maplibre"
+   * (default) and "deck.gl" scale it with the latitude of the center,
+   * "mapbox" does so only from zoom 3 to 5. `fov` is the vertical field of
+   * view in degrees (default 36.87, the renderers' default).
+   */
+  clusterGlobeView(view) {
+    const cap = Cap.fromView(view);
+    const out = this.#cap(cap);
+    out.viewRadius = cap.view * DEG;
+    out.mergeRadius = cap.radius * DEG;
+    return out;
+  }
+
+  #cap(cap) {
+    const res = cap.resolution(this.resolution);
+    const ranges = this.#near(cap, res);
+    const c = new Candidates();
+    for (let r = 0; r < ranges.length; r += 2) {
+      this.#split(ranges[r], ranges[r + 1], res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
+    }
+    return cap.merge(c).output();
+  }
+}

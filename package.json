@@ -1,0 +1,54 @@
+{
+  "name": "h3-cluster",
+  "version": "0.1.0",
+  "description": "Cluster H3 cells for flat and globe maps, in plain JavaScript: no H3 library, no WebAssembly",
+  "license": "BSD-3-Clause",
+  "author": "Julien Colot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jcolot/h3-cluster.git"
+  },
+  "keywords": [
+    "h3",
+    "cluster",
+    "clustering",
+    "globe",
+    "maplibre",
+    "mapbox",
+    "deck.gl",
+    "geospatial",
+    "markers"
+  ],
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "index.d.ts",
+    "LICENSE",
+    "LICENSE-H3"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/cells.mjs && node test/views.mjs && tsc -p test",
+    "bench": "node bench/views.mjs",
+    "bench:cluster": "node bench/cluster.mjs",
+    "size": "esbuild src/index.js --bundle --minify --format=esm | gzip -9 | wc -c"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "h3-js": "^4.5.0",
+    "h3o-wasm": "^0.11.1",
+    "supercluster": "^9.1.0",
+    "typescript": "~5.6.2"
+  }
+}

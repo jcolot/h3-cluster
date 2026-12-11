@@ -1,0 +1,311 @@
+// Flat and globe views, against brute force with h3-js: cluster every cell,
+// then merge by comparing every pair of clusters.
+//
+//   node test/views.mjs
+import assert from 'node:assert/strict';
+import * as h3 from 'h3-js';
+import { cellToLatLng, ClusterIndex } from '../src/index.js';
+
+let seed = 7;
+const rnd = () => {
+  // mulberry32
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+};
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
+const toRad = (d) => d * (Math.PI / 180);
+const toVec = (lat, lng) => [Math.cos(toRad(lat)) * Math.cos(toRad(lng)), Math.cos(toRad(lat)) * Math.sin(toRad(lng)), Math.sin(toRad(lat))];
+const plus = (a, b) => a.map((x, i) => x + b[i]);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const normalize = (v) => {
+  const norm = Math.sqrt(dot(v, v));
+  return norm > 0 ? v.map((x) => x / norm) : null;
+};
+const chord = (a, b) => Math.hypot(...normalize(a).map((x, i) => x - normalize(b)[i]));
+const hex = (c) => c.toString(16);
+const edgeKm = (res) => h3.getHexagonEdgeLengthAvg(res, 'km');
+const EARTH_RADIUS_KM = 6371.007180918475;
+const EDGE = 7 ** -0.25;
+const MAX_LAT = 85.0511287798066;
+
+// Uniform points, and dense spots at several scales: a city, a pentagon, the
+// antimeridian, both poles.
+const coords = [];
+for (let i = 0; i < 4000; i++) coords.push((Math.asin(2 * rnd() - 1) * 180) / Math.PI, rnd() * 360 - 180);
+const spots = [[37.77, -122.42], h3.cellToLatLng(h3.getPentagons(9)[3]), [-17, 180], [90, 0], [-90, 0]];
+for (const [lat, lng] of spots) {
+  for (const spread of [1, 1e-2, 1e-4, 1e-5]) {
+    for (let i = 0; i < 400; i++) {
+      const la = lat + gauss() * spread;
+      const ln = lng + gauss() * spread;
+      coords.push(Math.max(-90, Math.min(90, la)), ln > 180 ? ln - 360 : ln);
+    }
+  }
+}
+const N = coords.length / 2;
+
+/** Clusters of `cells` by parent; each cell has its center's unit vector. */
+function group(cells, vectors, parentOf) {
+  const clusters = new Map();
+  cells.forEach((cell, i) => {
+    const parent = parentOf(cell, i);
+    const c = clusters.get(parent) ?? { cell: parent, count: 0, sum: [0, 0, 0] };
+    c.count++;
+    c.sum = plus(c.sum, vectors[i]);
+    clusters.set(parent, c);
+  });
+  return [...clusters.values()];
+}
+
+/** Greedy merge, largest first: `near(a, b)` says if b merges into a. */
+function merge(nodes, near, inside) {
+  nodes.sort((a, b) => b.count - a.count || (BigInt(`0x${a.cell}`) < BigInt(`0x${b.cell}`) ? -1 : 1));
+  const used = new Set();
+  const out = [];
+  for (const s of nodes) {
+    if (used.has(s)) continue;
+    used.add(s);
+    const g = { cell: s.cell, count: s.count, sum: s.sum, members: [s.cell] };
+    for (const o of nodes) {
+      if (used.has(o) || !near(s, o)) continue;
+      used.add(o);
+      g.count += o.count;
+      g.sum = plus(g.sum, o.sum);
+      g.members.push(o.cell);
+    }
+    if (inside(g.sum)) out.push(g);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- flat views
+
+const mod1 = (x) => x - Math.floor(x);
+const project = (lat, lng) => {
+  const sin = Math.sin(toRad(Math.max(-MAX_LAT, Math.min(MAX_LAT, lat))));
+  return [lng / 360 + 0.5, 0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)];
+};
+const center = ([x, y, z]) => [(Math.atan2(z, Math.hypot(x, y)) * 180) / Math.PI, (Math.atan2(y, x) * 180) / Math.PI];
+
+function referenceView(cells, vectors, lats, fine, [south, west, north, east], zoom, radius) {
+  const r = radius / (256 * 2 ** zoom);
+  const resolution = (cosLat) => {
+    const max = EDGE * r * 2 * Math.PI * EARTH_RADIUS_KM * Math.max(cosLat, Math.cos(toRad(MAX_LAT)));
+    for (let res = 0; res < fine; res++) if (edgeKm(res) <= max) return res;
+    return fine;
+  };
+  const coarse = resolution(1);
+  // The first cell of each coarse cell, in cell order, decides its resolution.
+  const first = new Map();
+  cells.forEach((cell, i) => {
+    const key = h3.cellToParent(cell, coarse);
+    const f = first.get(key);
+    if (f === undefined || cell < cells[f]) first.set(key, i);
+  });
+  const clusters = group(cells, vectors, (cell) => {
+    const res = resolution(Math.cos(toRad(lats[first.get(h3.cellToParent(cell, coarse))])));
+    return h3.cellToParent(cell, res);
+  });
+
+  const width = (east < west ? east - west + 360 : east - west) / 360;
+  const left = west / 360 + 0.5;
+  const [top, bottom] = [project(north, 0)[1], project(south, 0)[1]];
+  const inside = ([x, y], pad) =>
+    (width + 2 * pad >= 1 || mod1(x - left + pad) <= width + 2 * pad) && y >= top - pad && y <= bottom + pad;
+  const around = width + 8 * r >= 1;
+  const nodes = clusters.map((c) => ({ ...c, at: project(...center(c.sum)) })).filter((c) => inside(c.at, 4 * r));
+  const near = (s, o) => {
+    let dx = Math.abs(mod1(s.at[0] - left + 4 * r) - mod1(o.at[0] - left + 4 * r));
+    if (around) dx = Math.min(dx, 1 - dx);
+    return Math.hypot(dx, s.at[1] - o.at[1]) <= r;
+  };
+  return merge(nodes, near, (sum) => inside(project(...center(sum)), 0));
+}
+
+// ------------------------------------------------------------ globe views
+
+// Angles compared as squared chords between unit vectors.
+const chord2 = (angle) => (2 * Math.sin(angle / 2)) ** 2;
+const dist2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+
+function referenceGlobe(cells, vectors, fine, lat, lng, view, radius) {
+  const [v, r] = [toRad(view), toRad(radius)];
+  const padded = Math.min(v + 4 * r, Math.PI);
+  const at = toVec(lat, lng);
+  let res = 0;
+  while (res < fine && edgeKm(res) > EDGE * r * EARTH_RADIUS_KM) res++;
+  const nodes = group(cells, vectors, (cell) => h3.cellToParent(cell, res))
+    .map((c) => ({ ...c, at: normalize(c.sum) }))
+    .filter((c) => c.at && (padded >= Math.PI || dist2(c.at, at) <= chord2(padded)));
+  return merge(nodes, (s, o) => dist2(s.at, o.at) <= chord2(r), (sum) => {
+    const c = normalize(sum);
+    return c !== null && dist2(c, at) <= chord2(v);
+  });
+}
+
+// The renderers' globe sizes, as their sources compute them, and the visible
+// angle found by bisection on the perspective projection.
+const smoothstep = (a, b, x) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+const globeRadiusPx = {
+  // maplibre-gl 5 getGlobeRadiusPixels; deck.gl 9 GlobeViewport (256 * scale, scale = 2^zoom / (π cos lat))
+  maplibre: (z, lat) => (512 * 2 ** z) / (2 * Math.PI) / Math.cos(toRad(Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)))),
+  // mapbox-gl 3 globe pixelSpaceConversion with getProjectionInterpolationT (range [3, 5], 1024 px)
+  mapbox: (z, lat, size) => {
+    const shift = Math.log2(Math.min(1024, size) / 1024);
+    const t = smoothstep(3 + shift, 5 + shift, z);
+    const ref = 1 / Math.cos(toRad(45));
+    const at = 1 / Math.cos(toRad(Math.max(-MAX_LAT, Math.min(MAX_LAT, lat))));
+    return ((512 * 2 ** z) / (2 * Math.PI)) * ((1 - t) * ref + t * at);
+  },
+};
+globeRadiusPx['deck.gl'] = globeRadiusPx.maplibre;
+
+function globeAngles({ lat, zoom, width, height, radius = 40, renderer = 'maplibre', fov = 36.87 }) {
+  const R = globeRadiusPx[renderer](zoom, lat, Math.max(width, height));
+  const cam = (0.5 * height) / Math.tan(toRad(fov) / 2);
+  const onScreen = (a) => (cam * R * Math.sin(a)) / (cam + R - R * Math.cos(a));
+  const horizon = Math.acos(R / (R + cam));
+  const target = Math.hypot(width, height) / 2;
+  let [lo, hi] = [0, horizon];
+  if (onScreen(horizon) > target) {
+    for (let i = 0; i < 200; i++) {
+      const mid = (lo + hi) / 2;
+      if (onScreen(mid) < target) lo = mid;
+      else hi = mid;
+    }
+  }
+  return { view: (hi * 180) / Math.PI, merge: (Math.min(radius / R, Math.PI) * 180) / Math.PI };
+}
+
+// ------------------------------------------------------------------ checks
+
+function same(got, ref, label) {
+  assert.deepEqual(Array.from(got.cells, hex), ref.map((c) => c.cell), `${label}: cells`);
+  assert.deepEqual(Array.from(got.counts), ref.map((c) => c.count), `${label}: counts`);
+  assert.equal(got.centers.length, 2 * ref.length);
+  assert.equal(got.memberOffsets.length, ref.length + 1, label);
+  ref.forEach((c, i) => {
+    // Rounding in sums grows with the count, and points that cancel out
+    // (far apart, at low zoom) make the sum short: so does its direction.
+    const d = chord(toVec(got.centers[2 * i], got.centers[2 * i + 1]), c.sum);
+    const tolerance = 1e-13 * Math.max(10, c.count / Math.sqrt(dot(c.sum, c.sum)));
+    assert.ok(d < tolerance, `${label}: center of ${c.cell} is off by ${d} rad`);
+    const members = got.memberCells.slice(got.memberOffsets[i], got.memberOffsets[i + 1]);
+    assert.deepEqual(Array.from(members, hex).sort(), c.members.sort(), `${label}: members of ${c.cell}`);
+    assert.equal(hex(members[0]), c.cell, `${label}: first member of ${c.cell}`);
+  });
+}
+
+// Map windows of 1280 x 800 pixels around each spot, and some odd ones.
+const views = [];
+for (const [lat, lng] of [...spots, [65, 20], [0, -179.9]]) {
+  for (const zoom of [0, 1, 2.5, 4, 7, 10, 13, 17, 21]) {
+    const d = 360 / (256 * 2 ** zoom);
+    const h = 400 * d * Math.max(0.1, Math.cos(toRad(lat)));
+    const w = Math.min(640 * d, 180);
+    views.push([[Math.max(-90, lat - h), lng - w, Math.min(90, lat + h), lng + w], zoom]);
+  }
+}
+for (const zoom of [0, 1, 3, 5]) {
+  views.push([[-90, -180, 90, 180], zoom], [[-60, 170, 60, -170], zoom], [[-60, 530, 60, 550], zoom]);
+  views.push([[-60, -175, 60, 175], zoom], [[80, -30, 90, 30], zoom], [[-85, -400, 85, 400], zoom]);
+}
+
+// Globes: 40 and 90 pixel radii at each zoom, seen from each spot.
+const globes = [];
+for (const [lat, lng] of [...spots, [65, 20], [0, -179.9], [89.9, 45]]) {
+  for (const zoom of [0, 1, 2.5, 4, 7, 10, 13, 17, 21]) {
+    const d = 360 / (256 * 2 ** zoom);
+    for (const px of [40, 90]) globes.push([lat, lng, Math.min(180, 700 * d), px * d]);
+  }
+  globes.push([lat, lng, 180, 5], [lat, lng, 30, 0.5]);
+}
+
+const stats = { views: 0, shown: 0, merges: 0, globes: 0, globeShown: 0, globeMerges: 0, globeViews: 0 };
+for (const fine of [15, 8, 0]) {
+  const cells = Array.from({ length: N }, (_, i) => h3.latLngToCell(coords[2 * i], coords[2 * i + 1], fine));
+  // Cell centers: test/cells.mjs checks them against h3-js, which is less
+  // precise close to the poles.
+  const lats = cells.map((c) => cellToLatLng(c)[0]);
+  const vectors = cells.map((c) => toVec(...cellToLatLng(c)));
+  const index = new ClusterIndex(cells);
+
+  for (const [bounds, zoom] of views) {
+    for (const radius of [40, 90]) {
+      const label = `cells res ${fine}, view ${bounds} z${zoom} r${radius}`;
+      const want = referenceView(cells, vectors, lats, fine, bounds, zoom, radius);
+      same(index.clusterView(bounds, zoom, radius), want, label);
+      stats.views++;
+      stats.shown += want.length;
+      stats.merges += want.reduce((n, c) => n + c.members.length - 1, 0);
+    }
+  }
+  for (const [lat, lng, view, radius] of globes) {
+    const label = `cells res ${fine}, globe ${lat},${lng} view ${view} radius ${radius}`;
+    const want = referenceGlobe(cells, vectors, fine, lat, lng, view, radius);
+    same(index.clusterGlobe(lat, lng, view, radius), want, label);
+    stats.globes++;
+    stats.globeShown += want.length;
+    stats.globeMerges += want.reduce((n, c) => n + c.members.length - 1, 0);
+  }
+  for (const [lat, lng] of [...spots, [65, 20], [0, -179.9]]) {
+    for (const zoom of [-2, 0, 1.5, 3, 4, 5, 7, 10, 14, 20]) {
+      for (const view of [
+        { lat, lng, zoom, width: 1280, height: 800 },
+        { lat, lng, zoom, width: 1280, height: 800, renderer: 'mapbox', radius: 60 },
+        { lat, lng, zoom, width: 400, height: 700, renderer: 'mapbox' },
+        { lat, lng, zoom, width: 1280, height: 800, renderer: 'deck.gl', fov: 60 },
+      ]) {
+        const label = `cells res ${fine}, globe view ${JSON.stringify(view)}`;
+        const got = index.clusterGlobeView(view);
+        const want = globeAngles(view);
+        assert.ok(Math.abs(got.viewRadius - want.view) < 1e-9 * Math.max(1, want.view), `${label}: view ${got.viewRadius} != ${want.view}`);
+        assert.ok(Math.abs(got.mergeRadius - want.merge) < 1e-12 * Math.max(1, want.merge), `${label}: merge ${got.mergeRadius} != ${want.merge}`);
+        const plain = index.clusterGlobe(lat, lng, got.viewRadius, got.mergeRadius);
+        for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets']) {
+          assert.deepEqual(Array.from(got[key]), Array.from(plain[key]), `${label}: ${key}`);
+        }
+        stats.globeViews++;
+      }
+    }
+  }
+}
+assert.ok(stats.merges > 0 && stats.globeMerges > 0);
+
+// Errors and edge cases.
+const index = new ClusterIndex([h3.latLngToCell(0, 0, 9)]);
+const throws = (fn, re) => assert.throws(fn, (e) => re.test(String(e)));
+throws(() => index.clusterView([0, 0, 1], 3), /bounds/);
+throws(() => index.clusterView('0,0,1,1', 3), /bounds/);
+throws(() => index.clusterView([1, 0, 0, 1], 3), /south <= north/);
+throws(() => index.clusterView([0, NaN, 1, 1], 3), /bounds/);
+throws(() => index.clusterView([0, 0, 1, 1], 31), /zoom/);
+throws(() => index.clusterView([0, 0, 1, 1], 3, 0.5), /radius/);
+throws(() => index.clusterGlobe(91, 0, 10, 1), /lat/);
+throws(() => index.clusterGlobe(0, NaN, 10, 1), /lat/);
+throws(() => index.clusterGlobe(0, 0, 0, 1), /viewRadius/);
+throws(() => index.clusterGlobe(0, 0, 181, 1), /viewRadius/);
+throws(() => index.clusterGlobe(0, 0, 10, 0), /mergeRadius/);
+throws(() => index.clusterGlobe(0, 0, 10, NaN), /mergeRadius/);
+const at = { lat: 0, lng: 0, zoom: 3, width: 800, height: 600 };
+throws(() => index.clusterGlobeView(), /view must be an object/);
+throws(() => index.clusterGlobeView({ ...at, lat: undefined }), /view.lat/);
+throws(() => index.clusterGlobeView({ ...at, zoom: 31 }), /view.zoom/);
+throws(() => index.clusterGlobeView({ ...at, width: 0 }), /width/);
+throws(() => index.clusterGlobeView({ ...at, radius: 0.5 }), /view.radius/);
+throws(() => index.clusterGlobeView({ ...at, radius: 'big' }), /view.radius/);
+throws(() => index.clusterGlobeView({ ...at, fov: 180 }), /view.fov/);
+throws(() => index.clusterGlobeView({ ...at, renderer: 'cesium' }), /view.renderer/);
+throws(() => index.clusterGlobeView({ ...at, renderer: 'toString' }), /view.renderer/);
+const empty = new ClusterIndex([]);
+assert.deepEqual(Array.from(empty.clusterView([-90, -180, 90, 180], 0).memberOffsets), [0]);
+assert.deepEqual(Array.from(empty.clusterGlobe(0, 0, 180, 10).memberOffsets), [0]);
+
+console.log(`clusterView matches brute force (${stats.views} views, ${stats.shown} clusters, ${stats.merges} merges).`);
+console.log(`clusterGlobe matches brute force (${stats.globes} views, ${stats.globeShown} clusters, ${stats.globeMerges} merges).`);
+console.log(`clusterGlobeView matches the renderers' globe sizes (${stats.globeViews} views).`);

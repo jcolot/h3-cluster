@@ -184,7 +184,7 @@ function globeAngles({ lat, zoom, width, height, radius = 40, renderer = 'maplib
 
 // ------------------------------------------------------------------ checks
 
-function same(got, ref, label) {
+function same(got, ref, label, index) {
   assert.deepEqual(Array.from(got.cells, hex), ref.map((c) => c.cell), `${label}: cells`);
   assert.deepEqual(Array.from(got.counts), ref.map((c) => c.count), `${label}: counts`);
   assert.equal(got.centers.length, 2 * ref.length);
@@ -198,6 +198,10 @@ function same(got, ref, label) {
     const members = got.memberCells.slice(got.memberOffsets[i], got.memberOffsets[i + 1]);
     assert.deepEqual(Array.from(members, hex).sort(), c.members.sort(), `${label}: members of ${c.cell}`);
     assert.equal(hex(members[0]), c.cell, `${label}: first member of ${c.cell}`);
+    if (i < 20) {
+      const inside = members.reduce((n, cell) => n + index.members(cell).length, 0);
+      assert.equal(inside, c.count, `${label}: members of the member cells of ${c.cell}`);
+    }
   });
 }
 
@@ -227,28 +231,37 @@ for (const [lat, lng] of [...spots, [65, 20], [0, -179.9], [89.9, 45]]) {
 }
 
 const stats = { views: 0, shown: 0, merges: 0, globes: 0, globeShown: 0, globeMerges: 0, globeViews: 0 };
-for (const fine of [15, 8, 0]) {
+for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'points'], [6, 'points']]) {
   const cells = Array.from({ length: N }, (_, i) => h3.latLngToCell(coords[2 * i], coords[2 * i + 1], fine));
-  // Cell centers: test/cells.mjs checks them against h3-js, which is less
-  // precise close to the poles.
-  const lats = cells.map((c) => cellToLatLng(c)[0]);
-  const vectors = cells.map((c) => toVec(...cellToLatLng(c)));
-  const index = new ClusterIndex(cells);
+  let lats;
+  let vectors;
+  let index;
+  if (kind === 'cells') {
+    // Cell centers: test/cells.mjs checks them against h3-js, which is less
+    // precise close to the poles.
+    lats = cells.map((c) => cellToLatLng(c)[0]);
+    vectors = cells.map((c) => toVec(...cellToLatLng(c)));
+    index = new ClusterIndex(cells);
+  } else {
+    lats = cells.map((_, i) => coords[2 * i]);
+    vectors = cells.map((_, i) => toVec(coords[2 * i], coords[2 * i + 1]));
+    index = ClusterIndex.fromLatLngs(coords, fine);
+  }
 
   for (const [bounds, zoom] of views) {
     for (const radius of [40, 90]) {
-      const label = `cells res ${fine}, view ${bounds} z${zoom} r${radius}`;
+      const label = `${kind} res ${fine}, view ${bounds} z${zoom} r${radius}`;
       const want = referenceView(cells, vectors, lats, fine, bounds, zoom, radius);
-      same(index.clusterView(bounds, zoom, radius), want, label);
+      same(index.clusterView(bounds, zoom, radius), want, label, index);
       stats.views++;
       stats.shown += want.length;
       stats.merges += want.reduce((n, c) => n + c.members.length - 1, 0);
     }
   }
   for (const [lat, lng, view, radius] of globes) {
-    const label = `cells res ${fine}, globe ${lat},${lng} view ${view} radius ${radius}`;
+    const label = `${kind} res ${fine}, globe ${lat},${lng} view ${view} radius ${radius}`;
     const want = referenceGlobe(cells, vectors, fine, lat, lng, view, radius);
-    same(index.clusterGlobe(lat, lng, view, radius), want, label);
+    same(index.clusterGlobe(lat, lng, view, radius), want, label, index);
     stats.globes++;
     stats.globeShown += want.length;
     stats.globeMerges += want.reduce((n, c) => n + c.members.length - 1, 0);
@@ -261,7 +274,7 @@ for (const fine of [15, 8, 0]) {
         { lat, lng, zoom, width: 400, height: 700, renderer: 'mapbox' },
         { lat, lng, zoom, width: 1280, height: 800, renderer: 'deck.gl', fov: 60 },
       ]) {
-        const label = `cells res ${fine}, globe view ${JSON.stringify(view)}`;
+        const label = `${kind} res ${fine}, globe view ${JSON.stringify(view)}`;
         const got = index.clusterGlobeView(view);
         const want = globeAngles(view);
         assert.ok(Math.abs(got.viewRadius - want.view) < 1e-9 * Math.max(1, want.view), `${label}: view ${got.viewRadius} != ${want.view}`);

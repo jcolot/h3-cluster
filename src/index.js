@@ -7,9 +7,9 @@
 //
 // The views are ports of h3o-wasm's PointIndex.clusterView, clusterGlobe and
 // clusterGlobeView: same views, same resolutions, same merges, same output.
-import { decode, each, HI, LO, parse } from './cells.js';
+import { decode, each, encode, HI, LO, parse, readCell, unitVector } from './cells.js';
 
-export { cellToLatLng, cluster } from './cells.js';
+export { cellToLatLng, cluster, latLngToCell } from './cells.js';
 
 const EARTH_RADIUS_KM = 6371.007180918475;
 /** Average hexagon edge per resolution, in km (h3o). */
@@ -97,6 +97,37 @@ function sortedPositions(pairs, n, compare) {
   const out = new Uint32Array(n);
   for (let m = 0; m < n; m++) out[m] = pairs ? pairs[m] % n : m;
   return pairs ? out : out.sort(compare);
+}
+
+/**
+ * Positions of `keys` (integers below 2^52) in ascending order, stable: a
+ * radix sort, 13 bits at a time, skipping digits that are the same for all.
+ */
+function sortOrder(keys) {
+  const n = keys.length;
+  const hi = new Uint32Array(n);
+  const lo = new Uint32Array(n);
+  for (let m = 0; m < n; m++) {
+    hi[m] = Math.floor(keys[m] / 2 ** 26);
+    lo[m] = keys[m] - hi[m] * 2 ** 26;
+  }
+  let order = new Uint32Array(n);
+  for (let m = 0; m < n; m++) order[m] = m;
+  let next = new Uint32Array(n);
+  const counts = new Uint32Array(8192);
+  for (const [words, shift] of [[lo, 0], [lo, 13], [hi, 0], [hi, 13]]) {
+    counts.fill(0);
+    for (let m = 0; m < n; m++) counts[(words[m] >>> shift) & 8191]++;
+    if (n === 0 || counts[(words[0] >>> shift) & 8191] === n) continue;
+    let total = 0;
+    for (let d = 0; d < 8192; d++) [counts[d], total] = [total, total + counts[d]];
+    for (let m = 0; m < n; m++) {
+      const p = order[m];
+      next[counts[(words[p] >>> shift) & 8191]++] = p;
+    }
+    [order, next] = [next, order];
+  }
+  return order;
 }
 
 /** Like Rust's `rem_euclid`. */
@@ -612,24 +643,53 @@ class Cap {
 export class ClusterIndex {
   /** Cell keys (base cell and digits), sorted. */
   #keys;
-  /** Running totals of the cells' centers, 6 numbers per cell, from 0. */
+  /** Position in the input of each sorted key. */
+  #order;
+  /** Running totals of the centers, 6 numbers per cell, from 0. */
   #sums;
+  /** Points for the constructor, from `fromLatLngs`. */
+  static #points = null;
 
   /**
    * @param {BigUint64Array | ArrayLike<string | bigint>} cells H3 cells, of any resolutions.
    *   Clusters can be at most as fine as the coarsest of them.
    */
   constructor(cells) {
-    const n = cells.length;
-    // Key: base cell and digits, the low 52 bits of the cell. Unused digits
-    // are 7, so the key also gives the resolution.
-    const keys = new Float64Array(n);
+    const points = ClusterIndex.#points;
+    ClusterIndex.#points = null;
+    let n;
+    let keys;
+    let vectors = null;
     let finest = 15;
-    each(cells, (hi, lo, at) => {
-      finest = Math.min(finest, parse(hi, lo, at));
-      keys[at] = (hi & 0xfffff) * P32 + lo;
-    });
-    keys.sort();
+    if (points) {
+      // Key: the cell of each point at `res`; the sums are of the points.
+      const { coords, res } = points;
+      n = coords.length / 2;
+      keys = new Float64Array(n);
+      vectors = new Float64Array(3 * n);
+      finest = res;
+      for (let p = 0; p < n; p++) {
+        const [lat, lng] = [coords[2 * p], coords[2 * p + 1]];
+        if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+          throw new TypeError(`point ${p} is not a finite [lat, lng]`);
+        }
+        unitVector(lat, lng, vector);
+        vectors.set(vector, 3 * p);
+        keys[p] = encode(vector[0], vector[1], vector[2], res);
+      }
+    } else {
+      // Key: base cell and digits, the low 52 bits of the cell. Unused digits
+      // are 7, so the key also gives the resolution.
+      n = cells?.length;
+      keys = new Float64Array(n ?? 0);
+      each(cells, (hi, lo, at) => {
+        finest = Math.min(finest, parse(hi, lo, at));
+        keys[at] = (hi & 0xfffff) * P32 + lo;
+      });
+    }
+    const order = sortOrder(keys);
+    const sorted = new Float64Array(n);
+    for (let m = 0; m < n; m++) sorted[m] = keys[order[m]];
 
     // Running totals of the centers, as unit vectors. Each total is two
     // numbers, whose sum is exact to about 1e-32 of it, so that differences
@@ -637,11 +697,18 @@ export class ClusterIndex {
     const sums = new Float64Array(6 * (n + 1));
     const total = new Float64Array(6);
     for (let m = 0; m < n; m++) {
-      const key = keys[m];
-      let res = 15;
-      for (let t = key; res > 0 && t % 8 === 7; t = (t - 7) / 8) res--;
-      const hi = Math.floor(key / P32);
-      decode(0x08000000 + res * 2 ** 20 + hi, key - hi * P32, m, vector, 0);
+      if (vectors) {
+        const p = 3 * order[m];
+        vector[0] = vectors[p];
+        vector[1] = vectors[p + 1];
+        vector[2] = vectors[p + 2];
+      } else {
+        const key = sorted[m];
+        let res = 15;
+        for (let t = key; res > 0 && t % 8 === 7; t = (t - 7) / 8) res--;
+        const hi = Math.floor(key / P32);
+        decode(0x08000000 + res * 2 ** 20 + hi, key - hi * P32, m, vector, 0);
+      }
       for (let c = 0; c < 3; c++) {
         const [a, b] = [total[c], vector[c]];
         const s = a + b;
@@ -651,10 +718,48 @@ export class ClusterIndex {
       }
       sums.set(total, 6 * (m + 1));
     }
-    this.#keys = keys;
+    this.#keys = sorted;
+    this.#order = order;
     this.#sums = sums;
-    /** Finest resolution that can be clustered: the coarsest of the cells'. */
+    /** Finest resolution that can be clustered. */
     this.resolution = finest;
+  }
+
+  /**
+   * Indexes points, as a flat `[lat, lng, lat, lng, ...]` array in degrees,
+   * by their cell at `res` (default 15): the finest that can be clustered.
+   * Cluster centers are the mean of the points, not of their cells.
+   */
+  static fromLatLngs(coords, res = 15) {
+    if (!coords || typeof coords.length !== 'number' || coords.length % 2) {
+      throw new TypeError('coords must be a flat [lat, lng, lat, lng, ...] array');
+    }
+    if (!Number.isInteger(res) || res < 0 || res > 15) throw new RangeError('res must be an integer from 0 to 15');
+    ClusterIndex.#points = { coords, res };
+    try {
+      return new ClusterIndex();
+    } finally {
+      ClusterIndex.#points = null;
+    }
+  }
+
+  /**
+   * Positions, in the input, of the cells or points inside `cell`: a cell of
+   * a cluster, or of `memberCells`. It must be at most as fine as the index.
+   */
+  members(cell) {
+    let key = 0;
+    let res = 0;
+    readCell(cell, (hi, lo, r) => {
+      key = (hi & 0xfffff) * P32 + lo;
+      res = r;
+    });
+    this.#check(res);
+    const s = span(res);
+    const prefix = Math.floor(key / s);
+    const a = lowerBound(this.#keys, 0, this.length, prefix * s);
+    const b = lowerBound(this.#keys, a, this.length, (prefix + 1) * s);
+    return this.#order.slice(a, b);
   }
 
   /** Number of cells. */

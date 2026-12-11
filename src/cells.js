@@ -26,6 +26,12 @@ const AP7_ROT_RADS = 0.3334731722518321;
 const SQRT3_2 = 0.8660254037844386;
 /** A digit rotated 60° clockwise. */
 const CW = [0, 3, 6, 2, 5, 1, 4];
+/** A digit rotated 60° counterclockwise. */
+const CCW = [0, 5, 3, 1, 6, 4, 2];
+/** For each face, and i, j, k from 0 to 2: base cell × 8 + its 60° counterclockwise rotations. */
+const FACE_BASE = [128,144,192,264,240,259,393,387,403,64,45,85,176,128,144,329,264,240,32,5,21,121,64,45,249,176,128,16,48,112,80,88,139,193,187,203,0,13,77,40,16,48,145,80,88,33,29,61,65,0,13,129,40,16,56,168,304,72,152,275,113,163,291,24,109,237,8,56,168,49,72,152,34,101,213,1,24,109,17,8,56,208,336,464,232,344,499,305,379,515,96,229,357,104,208,336,169,232,344,35,125,253,25,96,229,57,104,208,248,328,392,352,424,491,465,523,603,120,181,269,224,248,328,337,352,424,36,69,133,97,120,181,209,224,248,400,384,395,256,243,267,195,147,131,560,536,531,419,400,384,299,256,243,664,699,683,595,560,536,457,419,400,200,184,195,136,91,83,115,51,19,360,312,299,283,200,184,219,136,91,504,475,459,451,360,312,371,283,200,288,160,115,272,155,75,307,171,59,440,320,219,435,288,160,411,272,155,576,483,371,587,440,320,571,435,288,512,376,307,496,347,235,467,339,211,672,552,411,659,512,376,611,496,347,776,715,571,787,672,552,771,659,512,600,520,467,488,427,355,395,331,251,752,688,611,651,600,520,531,488,427,856,835,771,811,752,688,683,651,600,456,472,507,592,627,635,667,739,763,296,315,363,416,456,472,563,592,627,192,187,203,259,296,315,403,416,456,368,480,579,448,547,643,507,619,723,216,323,443,280,368,480,363,448,547,112,163,291,139,216,323,203,280,368,568,712,779,584,731,827,579,707,843,408,555,675,432,568,712,443,584,731,304,379,515,275,408,555,291,432,568,768,832,859,784,883,923,779,891,955,608,691,755,656,768,832,675,784,883,464,523,603,499,608,691,515,656,768,680,696,667,808,819,803,859,899,915,528,539,563,648,680,696,755,808,819,392,387,403,491,528,539,603,648,680,760,736,664,632,624,595,505,475,459,872,864,805,745,760,736,617,632,624,940,949,917,849,872,864,721,745,760,720,616,504,640,544,451,577,483,371,848,744,637,793,720,616,705,640,544,939,877,765,905,848,744,841,793,720,840,704,576,824,728,587,777,715,571,904,792,645,929,840,704,889,824,728,938,853,725,969,904,792,953,929,840,952,888,776,920,880,787,857,835,771,968,928,829,961,952,888,897,920,880,937,909,845,945,968,928,913,961,952,912,896,856,800,816,811,665,699,683,944,960,925,865,912,896,737,800,816,936,973,957,873,944,960,761,865,912];
+/** Pentagons: faces where leaving the deleted K axis rotates clockwise. */
+const CW_OFFSET = { 14: [2, 6], 24: [1, 5], 38: [3, 7], 49: [0, 9], 58: [4, 8], 63: [11, 15], 72: [12, 16], 83: [10, 19], 97: [13, 17], 107: [14, 18] };
 
 /** Per resolution: the linear map from i, j to the gnomonic plane. */
 const PLANE = [];
@@ -33,6 +39,14 @@ for (let res = 0; res <= 15; res++) {
   const scale = RES0_U_GNOMONIC / Math.sqrt(7) ** res;
   const angle = res % 2 ? AP7_ROT_RADS : 0;
   PLANE.push(scale * Math.cos(angle), scale * Math.sin(angle));
+}
+
+/** Per resolution: the inverse map, from the gnomonic plane to i, j. */
+const UNPLANE = [];
+for (let res = 0; res <= 15; res++) {
+  const scale = RES0_U_GNOMONIC / Math.sqrt(7) ** res;
+  const angle = res % 2 ? AP7_ROT_RADS : 0;
+  UNPLANE.push(Math.cos(angle) / scale, Math.sin(angle) / scale);
 }
 
 /** Per face: center and the plane's axes, as x, y, z of C, E1, E2. */
@@ -67,7 +81,9 @@ function normalize() {
 
 /** One resolution finer: Class III rotates counterclockwise, Class II clockwise. */
 function downAperture7(ccw) {
-  const [a, b, c] = [i, j, k];
+  const a = i;
+  const b = j;
+  const c = k;
   if (ccw) {
     i = 3 * a + b;
     j = 3 * b + c;
@@ -80,15 +96,29 @@ function downAperture7(ccw) {
   normalize();
 }
 
-/** One resolution coarser, from a Class II to a Class III resolution. */
-function upAperture7() {
-  const [a, b] = [i - k, j - k];
-  [i, j, k] = [Math.round((2 * a + b) / 7), Math.round((3 * b - a) / 7), 0];
+/** One resolution coarser: the parent, counterclockwise to a Class II resolution. */
+function upAperture7(ccw) {
+  const a = i - k;
+  const b = j - k;
+  // Never halfway: the numerators are integers.
+  if (ccw) {
+    i = Math.round((3 * a - b) / 7);
+    j = Math.round((a + 2 * b) / 7);
+  } else {
+    i = Math.round((2 * a + b) / 7);
+    j = Math.round((3 * b - a) / 7);
+  }
+  k = 0;
   normalize();
 }
 
 function rotate60(ccw) {
-  [i, j, k] = ccw ? [i + k, i + j, j + k] : [i + j, j + k, i + k];
+  const a = i;
+  const b = j;
+  const c = k;
+  i = ccw ? a + c : a + b;
+  j = ccw ? a + b : b + c;
+  k = ccw ? b + c : a + c;
   normalize();
 }
 
@@ -172,23 +202,31 @@ export function decode(hi, lo, at, out, o) {
   }
 
   if (pentagon || res > 0 || i || j || k) {
-    const [i0, j0, k0] = [i, j, k];
+    const i0 = i;
+    const j0 = j;
+    const k0 = k;
     const class3 = res % 2 === 1;
     if (class3) downAperture7(false);
     const res2 = class3 ? res + 1 : res;
     if (adjustOverage(res2, pentagon && firstAxe(res) === 4)) {
       if (pentagon) while (adjustOverage(res2, false));
-      if (class3) upAperture7();
+      if (class3) upAperture7(false);
     } else if (class3) {
-      [i, j, k] = [i0, j0, k0];
+      i = i0;
+      j = j0;
+      k = k0;
     }
   }
 
   // Center: the point of the face's gnomonic plane, normalized.
-  const [a, b] = [i - k, j - k];
-  const [x, y] = [a - 0.5 * b, b * SQRT3_2];
-  const [c, s] = [PLANE[2 * res], PLANE[2 * res + 1]];
-  const [u, v] = [c * x - s * y, s * x + c * y];
+  const a = i - k;
+  const b = j - k;
+  const x = a - 0.5 * b;
+  const y = b * SQRT3_2;
+  const c = PLANE[2 * res];
+  const s = PLANE[2 * res + 1];
+  const u = c * x - s * y;
+  const v = s * x + c * y;
   const f = 9 * face;
   const px = FACE[f] + u * FACE[f + 3] + v * FACE[f + 6];
   const py = FACE[f + 1] + u * FACE[f + 4] + v * FACE[f + 7];
@@ -198,6 +236,147 @@ export function decode(hi, lo, at, out, o) {
   out[o + 1] = py / n;
   out[o + 2] = pz / n;
   return res;
+}
+
+/** The hex of a face's grid that contains the point x, y, into `i`, `j`, `k` (from DGGRID, via H3). */
+function hex2dToIjk(x, y) {
+  const a1 = Math.abs(x);
+  const a2 = Math.abs(y);
+  // First do a reverse conversion.
+  const x2 = a2 / SQRT3_2;
+  const x1 = a1 + x2 / 2;
+  // Check if we have the center of a hex, otherwise round correctly.
+  const m1 = Math.floor(x1);
+  const m2 = Math.floor(x2);
+  const r1 = x1 - m1;
+  const r2 = x2 - m2;
+  if (r1 < 0.5) {
+    if (r1 < 1 / 3) {
+      i = m1;
+      j = m2 + (r2 >= (1 + r1) / 2 ? 1 : 0);
+    } else {
+      i = m1 + (1 - r1 <= r2 && r2 < 2 * r1 ? 1 : 0);
+      j = m2 + (r2 >= 1 - r1 ? 1 : 0);
+    }
+  } else if (r1 < 2 / 3) {
+    j = m2 + (r2 >= 1 - r1 ? 1 : 0);
+    i = m1 + (2 * r1 - 1 >= r2 || r2 >= 1 - r1 ? 1 : 0);
+  } else {
+    i = m1 + 1;
+    j = m2 + (r2 >= r1 / 2 ? 1 : 0);
+  }
+  // Now fold across the axes if necessary.
+  if (x < 0) {
+    const offset = j % 2;
+    i -= 2 * (i - (j + offset) / 2) + offset;
+  }
+  if (y < 0) {
+    i -= Math.trunc((2 * j + 1) / 2);
+    j = -j;
+  }
+  k = 0;
+  normalize();
+}
+
+/** The first digit that is not 0, or 0. */
+function firstDigit(res) {
+  for (let r = 1; r <= res; r++) if (digits[r]) return digits[r];
+  return 0;
+}
+
+function rotateDigits(res, table) {
+  for (let r = 1; r <= res; r++) digits[r] = table[digits[r]];
+}
+
+/**
+ * The cell at `res` that contains the point x, y, z of the unit sphere, as its
+ * key: its base cell and digits, unused ones 7 (the low 52 bits of the cell).
+ */
+export function encode(x, y, z, res) {
+  // Nearest face center.
+  let f = 0;
+  let best = Infinity;
+  for (let n = 0; n < 20; n++) {
+    const dx = x - CENTER[3 * n];
+    const dy = y - CENTER[3 * n + 1];
+    const dz = z - CENTER[3 * n + 2];
+    const d = dx * dx + dy * dy + dz * dz;
+    if (d < best) {
+      best = d;
+      f = n;
+    }
+  }
+  // Gnomonic projection: the point of the face's tangent plane in the same
+  // direction, in the plane's axes, then in the hex grid of `res`.
+  const o = 9 * f;
+  const dot = x * FACE[o] + y * FACE[o + 1] + z * FACE[o + 2];
+  const u = (x * FACE[o + 3] + y * FACE[o + 4] + z * FACE[o + 5]) / dot;
+  const v = (x * FACE[o + 6] + y * FACE[o + 7] + z * FACE[o + 8]) / dot;
+  const c = UNPLANE[2 * res];
+  const s = UNPLANE[2 * res + 1];
+  hex2dToIjk(c * u + s * v, c * v - s * u);
+
+  // Digits, from the finest: the position of each cell in its parent.
+  for (let r = res; r >= 1; r--) {
+    const ci = i;
+    const cj = j;
+    const ck = k;
+    const ccw = r % 2 === 1;
+    upAperture7(ccw);
+    const pi = i;
+    const pj = j;
+    const pk = k;
+    downAperture7(ccw);
+    const di = ci - i;
+    const dj = cj - j;
+    const dk = ck - k;
+    const min = Math.min(di, dj, dk);
+    digits[r] = 4 * (di - min) + 2 * (dj - min) + (dk - min);
+    i = pi;
+    j = pj;
+    k = pk;
+  }
+
+  // Base cell, and the digits in its orientation.
+  const entry = FACE_BASE[27 * f + 9 * i + 3 * j + k];
+  const base = entry >> 3;
+  const rotations = entry & 7;
+  if (PENTAGONS.has(base)) {
+    // Out of the deleted K axis.
+    if (firstDigit(res) === 1) {
+      const offset = CW_OFFSET[base];
+      rotateDigits(res, offset && (offset[0] === f || offset[1] === f) ? CW : CCW);
+    }
+    for (let n = 0; n < rotations; n++) {
+      // Rotating JK would give K, the deleted axis: rotate once more.
+      const twice = firstDigit(res) === 3;
+      rotateDigits(res, CCW);
+      if (twice) rotateDigits(res, CCW);
+    }
+  } else {
+    for (let n = 0; n < rotations; n++) rotateDigits(res, CCW);
+  }
+
+  let key = base;
+  for (let r = 1; r <= res; r++) key = key * 8 + digits[r];
+  const span = 2 ** (3 * (15 - res));
+  return (key + 1) * span - 1;
+}
+
+/** The unit vector of `lat`, `lng` in degrees, into `out`. */
+export function unitVector(lat, lng, out) {
+  const la = lat * (Math.PI / 180);
+  const ln = lng * (Math.PI / 180);
+  const cos = Math.cos(la);
+  out[0] = cos * Math.cos(ln);
+  out[1] = cos * Math.sin(ln);
+  out[2] = Math.sin(la);
+}
+
+/** The cell, as a hex string, from its key and resolution. */
+function cellString(key, res) {
+  const hi = Math.floor(key / 2 ** 32);
+  return (0x08000000 + res * 2 ** 20 + hi).toString(16) + (key - hi * 2 ** 32).toString(16).padStart(8, '0');
 }
 
 /**
@@ -232,15 +411,30 @@ export function each(cells, fn) {
 
 const vector = new Float64Array(3);
 
+/** The cell at `res` that contains `lat`, `lng` (degrees), as a hex string, like h3-js. */
+export function latLngToCell(lat, lng, res) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new TypeError('lat and lng must be finite numbers');
+  if (!Number.isInteger(res) || res < 0 || res > 15) throw new RangeError('res must be an integer from 0 to 15');
+  unitVector(lat, lng, vector);
+  return cellString(encode(vector[0], vector[1], vector[2], res), res);
+}
+
+/**
+ * Reads one cell (a hex string or a bigint), checks it, and calls
+ * `fn(hi, lo, res)`. Its digits are then in `digits` and `path`.
+ */
+export function readCell(cell, fn) {
+  try {
+    each([cell], (hi, lo) => fn(hi, lo, parse(hi, lo, 0)));
+  } catch (e) {
+    if (!(e instanceof TypeError) || !/^cells\[0\]/.test(e.message)) throw e;
+    throw new TypeError(`${typeof cell === 'bigint' ? cell.toString(16) : String(cell)} is not an H3 cell`);
+  }
+}
+
 /** Center of a cell, as [lat, lng] in degrees. */
 export function cellToLatLng(cell) {
-  each([cell], (hi, lo) => {
-    try {
-      decode(hi, lo, 0, vector, 0);
-    } catch {
-      throw new TypeError(`${typeof cell === 'bigint' ? cell.toString(16) : cell} is not an H3 cell`);
-    }
-  });
+  readCell(cell, (hi, lo) => decode(hi, lo, 0, vector, 0));
   const [x, y, z] = vector;
   return [(Math.atan2(z, Math.hypot(x, y)) * 180) / Math.PI, (Math.atan2(y, x) * 180) / Math.PI];
 }

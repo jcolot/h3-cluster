@@ -4,7 +4,8 @@
 //   node bench/views.mjs 4         # 4M points
 //
 // The points are clustered around cities, with 10% in the city on screen and
-// 20% uniform. h3-cluster takes their res-15 cells; the others the points.
+// 20% uniform. Every library takes the points; h3-cluster also their res-15
+// cells, for the build time.
 // supercluster computes the clusters of every zoom up front; the others sort
 // once, and cluster a view when asked.
 import * as h3o from 'h3o-wasm/sync';
@@ -63,7 +64,8 @@ const row = (cells) => cells.map((c, i) => String(c).padStart(i ? 14 : 4)).join(
 const ms = (t) => (t === undefined ? '-' : `${t.toFixed(3)} ms`);
 
 const cells = h3o.latLngToCellsU64(coords, 15);
-const [indexMs, index] = time(() => new ClusterIndex(cells));
+const [cellsMs] = time(() => new ClusterIndex(cells));
+const [indexMs, index] = time(() => ClusterIndex.fromLatLngs(coords));
 const [pointMs, points] = time(() => new h3o.PointIndex(coords));
 const features = Array.from({ length: N }, (_, i) => ({
   type: 'Feature',
@@ -73,7 +75,7 @@ const features = Array.from({ length: N }, (_, i) => ({
 const [scMs, sc] = time(() => new Supercluster({ radius: RADIUS, extent: 256, maxZoom: 16 }).load(features));
 
 console.log(`${N / 1e6}M points, ${WIDTH} × ${HEIGHT} window, ${RADIUS} px radius, Node ${process.version}\n`);
-console.log(`build: h3-cluster ${indexMs.toFixed(0)} ms (from cells), PointIndex ${pointMs.toFixed(0)} ms (from points), supercluster ${scMs.toFixed(0)} ms (from GeoJSON)\n`);
+console.log(`build: h3-cluster ${indexMs.toFixed(0)} ms (${cellsMs.toFixed(0)} ms from the cells), PointIndex ${pointMs.toFixed(0)} ms, supercluster ${scMs.toFixed(0)} ms (from GeoJSON)\n`);
 console.log('flat map (zoom with 256-pixel tiles)');
 console.log(row(['zoom', 'clusters', 'h3-cluster', 'PointIndex', 'supercluster']));
 for (let zoom = 4; zoom <= 16; zoom++) {

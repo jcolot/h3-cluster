@@ -46,6 +46,9 @@ export interface GlobeClusters extends ViewClusters {
   mergeRadius: number;
 }
 
+/** The H3 cell at `res` (0 to 15) that contains `lat`, `lng` (degrees), as a hex string, like h3-js. */
+export function latLngToCell(lat: number, lng: number, res: number): string;
+
 /** Center of an H3 cell, as [lat, lng] in degrees. */
 export function cellToLatLng(cell: string | bigint): [lat: number, lng: number];
 
@@ -56,10 +59,23 @@ export function cellToLatLng(cell: string | bigint): [lat: number, lng: number];
  */
 export function cluster(cells: Cells, res: number): Clusters;
 
-/** H3 cells sorted once, to be clustered for any map view. */
+/** H3 cells or points, sorted once, to be clustered for any map view. */
 export class ClusterIndex {
   /** Cells of any resolutions. Clusters can be at most as fine as the coarsest of them. */
   constructor(cells: Cells);
+
+  /**
+   * Indexes points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by
+   * their cell at `res` (default 15): the finest that can be clustered.
+   * Cluster centers are the mean of the points, not of their cells.
+   */
+  static fromLatLngs(coords: ArrayLike<number>, res?: number): ClusterIndex;
+
+  /**
+   * Positions, in the input, of the cells or points inside `cell`: a cell of
+   * a cluster, or of `memberCells`. It must be at most as fine as the index.
+   */
+  members(cell: string | bigint): Uint32Array;
 
   /** Number of cells. */
   readonly length: number;

@@ -3,7 +3,7 @@
 //   node test/cells.mjs
 import assert from 'node:assert/strict';
 import * as h3 from 'h3-js';
-import { cellToLatLng, cluster, ClusterIndex } from '../src/index.js';
+import { cellToLatLng, cluster, ClusterIndex, latLngToCell } from '../src/index.js';
 
 let seed = 11;
 const rnd = () => {
@@ -54,6 +54,48 @@ for (const cell of cells) {
   else worstPole = Math.max(worstPole, d);
 }
 console.log(`cellToLatLng matches h3-js on ${cells.size} cells (worst ${worst.toExponential(1)} rad; ${worstPole.toExponential(1)} rad within 0.06° of a pole).`);
+
+// ----------------------------------------------------------- latLngToCell
+
+let located = 0;
+let ties = 0;
+const locate = (lat, lng, res) => {
+  const want = h3.latLngToCell(lat, lng, res);
+  assert.equal(latLngToCell(lat, lng, res), want, `latLngToCell(${lat}, ${lng}, ${res})`);
+  located++;
+};
+for (let res = 0; res <= 15; res++) {
+  const some = [...h3.getPentagons(res).flatMap((p) => h3.gridDisk(p, 2))];
+  if (res <= 1) some.push(...h3.getRes0Cells().flatMap((c) => h3.cellToChildren(c, res)));
+  for (let n = 0; n < 1500; n++) some.push(h3.latLngToCell((Math.asin(2 * rnd() - 1) * 180) / Math.PI, rnd() * 360 - 180, res));
+  for (const cell of some) {
+    const [lat, lng] = h3.cellToLatLng(cell);
+    locate(lat, lng, res);
+    for (const [vlat, vlng] of h3.cellToBoundary(cell)) {
+      // 1% of the way from a vertex to the center: inside, close to two edges.
+      locate(vlat + (lat - vlat) * 0.01, vlng + ((((lng - vlng + 540) % 360) - 180) * 0.01), res);
+      // On the vertex: any of the cells that share it.
+      const got = latLngToCell(vlat, vlng, res);
+      const want = h3.latLngToCell(vlat, vlng, res);
+      if (got !== want) {
+        ties++;
+        assert.ok(h3.gridDisk(want, 1).includes(got), `vertex ${vlat}, ${vlng} at res ${res}: ${got} is not next to ${want}`);
+        const corner = h3.cellToBoundary(got).some(([a, b]) => Math.abs(a - vlat) < 1e-9 && Math.abs((((b - vlng + 540) % 360) - 180)) < 1e-9);
+        assert.ok(corner, `vertex ${vlat}, ${vlng} at res ${res}: not a vertex of ${got}`);
+      }
+    }
+  }
+  for (let n = 0; n < 1000; n++) {
+    locate((Math.asin(2 * rnd() - 1) * 180) / Math.PI, rnd() * 360 - 180, res);
+    locate((n % 2 ? 1 : -1) * (90 - 10 ** (-10 * rnd())), rnd() * 360 - 180, res); // poles
+    locate(rnd() * 180 - 90, (n % 2 ? 1 : -1) * (180 - 10 ** (-10 * rnd())), res); // antimeridian
+  }
+  for (const [lat, lng] of [[90, 0], [-90, 0], [0, 180], [0, -180], [10, 540], [45, -720.5], [0, 0]]) locate(lat, lng, res);
+}
+throws(() => latLngToCell(NaN, 0, 5), /finite/);
+throws(() => latLngToCell(0, Infinity, 5), /finite/);
+throws(() => latLngToCell(0, 0, 16), /res must be/);
+console.log(`latLngToCell matches h3-js on ${located} points (and ${ties} cell vertices go to another of their cells).`);
 
 // ---------------------------------------------------------------- clusters
 
@@ -113,6 +155,57 @@ for (const cellRes of [15, 9, 4, 0]) {
 }
 same(cluster(BigUint64Array.from(['85283473fffffff'].map(big)), 3), cluster([big('85283473fffffff')], 3), 'bigint array', 0);
 
+// Points: clusters of their cells at `res`, centered on the points.
+for (const pointRes of [15, 7, 0]) {
+  const index = ClusterIndex.fromLatLngs(Float64Array.from(coords), pointRes);
+  assert.equal(index.resolution, pointRes);
+  assert.equal(index.length, N);
+  const hex = Array.from({ length: N }, (_, n) => h3.latLngToCell(coords[2 * n], coords[2 * n + 1], pointRes));
+  for (const res of [0, Math.floor(pointRes / 2), pointRes]) {
+    const groups = new Map();
+    hex.forEach((c, n) => {
+      const parent = h3.cellToParent(c, res);
+      const g = groups.get(parent) ?? { count: 0, sum: [0, 0, 0], ids: [] };
+      g.count++;
+      g.sum = g.sum.map((x, i) => x + vec([coords[2 * n], coords[2 * n + 1]])[i]);
+      g.ids.push(n);
+      groups.set(parent, g);
+    });
+    const parents = [...groups.keys()].sort((a, b) => (big(a) < big(b) ? -1 : 1));
+    const label = `points at res ${pointRes}, cluster res ${res}`;
+    same(index.cluster(res), {
+      cells: parents.map(big),
+      counts: parents.map((p) => groups.get(p).count),
+      centers: parents.flatMap((p) => {
+        const [x, y, z] = groups.get(p).sum;
+        return [(Math.atan2(z, Math.hypot(x, y)) * 180) / Math.PI, (Math.atan2(y, x) * 180) / Math.PI];
+      }),
+    }, label);
+    for (const p of parents.slice(0, 50)) {
+      assert.deepEqual(Array.from(index.members(p)).sort((a, b) => a - b), groups.get(p).ids, `${label}: members of ${p}`);
+      assert.deepEqual(index.members(big(p)), index.members(p));
+    }
+    checked++;
+  }
+}
+throws(() => ClusterIndex.fromLatLngs([0, 0, 1]), /flat \[lat, lng/);
+throws(() => ClusterIndex.fromLatLngs([0, 0, NaN, 1]), /point 1/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], 16), /res must be/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], 5).members(h3.latLngToCell(0, 0, 6)), /finer than the index/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], 5).members('nope'), /nope is not an H3 cell/);
+assert.equal(ClusterIndex.fromLatLngs([]).length, 0);
+
+// Cells: members are positions in the input.
+{
+  const hex = Array.from({ length: N }, (_, n) => h3.latLngToCell(coords[2 * n], coords[2 * n + 1], 9));
+  const index = new ClusterIndex(hex);
+  const { cells } = index.cluster(4);
+  for (const c of cells.slice(0, 100)) {
+    const want = hex.flatMap((h, n) => (h3.cellToParent(h, 4) === c.toString(16) ? [n] : []));
+    assert.deepEqual(Array.from(index.members(c)).sort((a, b) => a - b), want, `members of ${c.toString(16)}`);
+  }
+}
+
 // Cells of mixed resolutions.
 const mixed = Array.from({ length: N }, (_, n) => h3.latLngToCell(coords[2 * n], coords[2 * n + 1], 3 + Math.floor(rnd() * 13)));
 const mixedIndex = new ClusterIndex(mixed);
@@ -136,6 +229,8 @@ const deleted = (big(h3.getPentagons(5)[0]) | (1n << 42n)).toString(16);
 assert.equal(h3.isValidCell(deleted), false);
 throws(() => cluster([deleted], 3), /cells\[0\] is not an H3 cell/);
 throws(() => cellToLatLng(deleted), /is not an H3 cell/);
+throws(() => cellToLatLng('nope'), /^TypeError: nope is not an H3 cell/);
+throws(() => cellToLatLng(1n << 70n), /is not an H3 cell/);
 throws(() => mixedIndex.cluster(4), /finer than the index \(3\)/);
 throws(() => new ClusterIndex(['85283473fffffff', 'nope']), /cells\[1\]/);
 assert.equal(cluster([], 4).cells.length, 0);

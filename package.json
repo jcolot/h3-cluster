@@ -1,7 +1,7 @@
 {
   "name": "h3-cluster",
   "version": "0.1.0",
-  "description": "Cluster points or H3 cells for flat and globe maps, in plain JavaScript: no H3 library, no WebAssembly",
+  "description": "Cluster points, GeoJSON or H3 cells for flat and globe maps, in plain JavaScript: no H3 library, no WebAssembly",
   "license": "BSD-3-Clause",
   "author": "Julien Colot",
   "repository": {
@@ -17,7 +17,8 @@
     "mapbox",
     "deck.gl",
     "geospatial",
-    "markers"
+    "markers",
+    "geojson"
   ],
   "type": "module",
   "main": "./src/index.js",

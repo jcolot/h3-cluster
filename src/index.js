@@ -130,6 +130,77 @@ function sortOrder(keys) {
   return order;
 }
 
+/**
+ * Properties of any range of the sorted inputs, from the user's `map` and
+ * `reduce`. Blocks of 16, 256, 4096... inputs are reduced up front, so a
+ * range takes at most 30 `reduce` calls per block size.
+ *
+ * Accumulators always come from `map`, never from a block: `reduce` can
+ * change anything in them without touching the blocks.
+ */
+class Aggregator {
+  /** `leaf(m)`: properties of the input at sorted position `m`, a new object from `map`. */
+  constructor(n, leaf, reduce) {
+    this.leaf = leaf;
+    this.reduce = reduce;
+    this.levels = [null];
+    for (let size = 16; size <= n; size *= 16) {
+      const blocks = new Array(Math.floor(n / size));
+      for (let j = 0; j < blocks.length; j++) blocks[j] = this.range(j * size, (j + 1) * size);
+      this.levels.push(blocks);
+    }
+  }
+
+  /** Properties of the inputs from `a` to `b` (not empty), as a new object. */
+  range(a, b) {
+    const acc = this.leaf(a);
+    this.into(acc, a + 1, b);
+    return acc;
+  }
+
+  /** Reduces the inputs from `a` to `b` into `acc`, in order. */
+  into(acc, a, b) {
+    const { leaf, reduce, levels } = this;
+    const right = [];
+    // Inputs, then blocks of 16, of 256...: from each end, those that are
+    // not in a block of the next size.
+    for (let k = 0, size = 1; a < b; k++, size *= 16) {
+      const up = size * 16;
+      for (; a < b && a % up !== 0; a += size) reduce(acc, k === 0 ? leaf(a) : levels[k][a / size]);
+      while (a < b && b % up !== 0) {
+        b -= size;
+        right.push(k === 0 ? leaf(b) : levels[k][b / size]);
+      }
+    }
+    for (let r = right.length - 1; r >= 0; r--) reduce(acc, right[r]);
+  }
+}
+
+/** The user's `map` and `reduce`, checked. */
+function aggregation(options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('options must be an object');
+  }
+  const { map, reduce } = options ?? {};
+  if (reduce === undefined) {
+    if (map !== undefined) throw new TypeError('options.map needs options.reduce');
+    return null;
+  }
+  if (typeof reduce !== 'function') throw new TypeError('options.reduce must be a function');
+  if (typeof map !== 'function') throw new TypeError('options.map must be a function');
+  return { map, reduce };
+}
+
+/** `options.res`: 15 by default. */
+function resolutionOption(options) {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('options must be an object, like { res: 9 }');
+  }
+  const res = options?.res ?? 15;
+  if (!Number.isInteger(res) || res < 0 || res > 15) throw new RangeError('res must be an integer from 0 to 15');
+  return res;
+}
+
 /** Like Rust's `rem_euclid`. */
 function remEuclid(x, m) {
   const r = x % m;
@@ -173,9 +244,12 @@ class Candidates {
     this.x = [];
     this.y = [];
     this.z = [];
+    /** Range of sorted inputs in each candidate. */
+    this.start = [];
+    this.end = [];
   }
 
-  add(prefix, res, count, x, y, z) {
+  add(prefix, res, count, x, y, z, start, end) {
     const last = this.prefix.length - 1;
     if (last >= 0 && (res < this.res[last] || (res === this.res[last] && prefix < this.prefix[last]))) this.inOrder = false;
     this.prefix.push(prefix);
@@ -184,6 +258,8 @@ class Candidates {
     this.x.push(x);
     this.y.push(y);
     this.z.push(z);
+    this.start.push(start);
+    this.end.push(end);
   }
 
   /** Indexes of `kept` (ascending), largest first, then in cell order. */
@@ -647,23 +723,29 @@ export class ClusterIndex {
   #order;
   /** Running totals of the centers, 6 numbers per cell, from 0. */
   #sums;
-  /** Points for the constructor, from `fromLatLngs`. */
+  /** Properties of ranges of cells, if there are any. */
+  #aggregator = null;
+  /** Points for the constructor, from `fromLatLngs` and `fromGeoJSON`. */
   static #points = null;
 
   /**
    * @param {BigUint64Array | ArrayLike<string | bigint>} cells H3 cells, of any resolutions.
    *   Clusters can be at most as fine as the coarsest of them.
+   * @param {{ map: (index: number) => object, reduce: (acc: object, props: object) => void }} [options]
+   *   Properties of each cluster: `map(index)` gives those of the cell at `index` in
+   *   `cells`, as a new object, and `reduce(acc, props)` adds `props` into `acc`.
    */
-  constructor(cells) {
+  constructor(cells, options) {
     const points = ClusterIndex.#points;
     ClusterIndex.#points = null;
+    const agg = aggregation(options);
     let n;
     let keys;
     let vectors = null;
     let finest = 15;
     if (points) {
       // Key: the cell of each point at `res`; the sums are of the points.
-      const { coords, res } = points;
+      const { coords, res, ids } = points;
       n = coords.length / 2;
       keys = new Float64Array(n);
       vectors = new Float64Array(3 * n);
@@ -671,7 +753,7 @@ export class ClusterIndex {
       for (let p = 0; p < n; p++) {
         const [lat, lng] = [coords[2 * p], coords[2 * p + 1]];
         if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
-          throw new TypeError(`point ${p} is not a finite [lat, lng]`);
+          throw new TypeError(ids ? `feature ${ids[p]} has no finite coordinates` : `point ${p} is not a finite [lat, lng]`);
         }
         unitVector(lat, lng, vector);
         vectors.set(vector, 3 * p);
@@ -718,26 +800,65 @@ export class ClusterIndex {
       }
       sums.set(total, 6 * (m + 1));
     }
+    // Positions in the input: features without a geometry are not indexed.
+    const ids = points?.ids;
+    if (ids) for (let m = 0; m < n; m++) order[m] = ids[order[m]];
     this.#keys = sorted;
     this.#order = order;
     this.#sums = sums;
+    if (agg) this.#aggregator = new Aggregator(n, (m) => agg.map(order[m]), agg.reduce);
     /** Finest resolution that can be clustered. */
     this.resolution = finest;
   }
 
   /**
    * Indexes points, as a flat `[lat, lng, lat, lng, ...]` array in degrees,
-   * by their cell at `res` (default 15): the finest that can be clustered.
-   * Cluster centers are the mean of the points, not of their cells.
+   * by their cell at `options.res` (default 15): the finest that can be
+   * clustered. Cluster centers are the mean of the points, not of their
+   * cells. `options.map(index)` and `options.reduce` give properties, as
+   * with the constructor.
    */
-  static fromLatLngs(coords, res = 15) {
+  static fromLatLngs(coords, options) {
     if (!coords || typeof coords.length !== 'number' || coords.length % 2) {
       throw new TypeError('coords must be a flat [lat, lng, lat, lng, ...] array');
     }
-    if (!Number.isInteger(res) || res < 0 || res > 15) throw new RangeError('res must be an integer from 0 to 15');
-    ClusterIndex.#points = { coords, res };
+    return ClusterIndex.#fromPoints({ coords, res: resolutionOption(options), ids: null }, options);
+  }
+
+  /**
+   * Indexes GeoJSON points: a FeatureCollection, or an array of features.
+   * Features without a geometry are left out; other geometries than Point
+   * are an error. Like supercluster, `options.map(properties, index)` gives
+   * the properties of a feature (by default, a copy of them) and
+   * `options.reduce(acc, props)` adds `props` into `acc`.
+   */
+  static fromGeoJSON(points, options) {
+    const features = points?.type === 'FeatureCollection' ? points.features : points;
+    if (!features || typeof features.length !== 'number') {
+      throw new TypeError('points must be a GeoJSON FeatureCollection, or an array of features');
+    }
+    const res = resolutionOption(options);
+    const coords = new Float64Array(2 * features.length);
+    const ids = new Uint32Array(features.length);
+    let n = 0;
+    for (let i = 0; i < features.length; i++) {
+      const geometry = features[i]?.geometry;
+      if (geometry == null) continue;
+      if (geometry.type !== 'Point') throw new TypeError(`feature ${i} is not a Point`);
+      const xy = geometry.coordinates;
+      [coords[2 * n], coords[2 * n + 1]] = [xy?.[1], xy?.[0]];
+      ids[n++] = i;
+    }
+    const map = options?.map ?? ((properties) => ({ ...properties }));
+    const props = typeof map === 'function' ? (i) => map(features[i].properties, i) : map;
+    const agg = options?.reduce === undefined && options?.map === undefined ? undefined : { map: props, reduce: options.reduce };
+    return ClusterIndex.#fromPoints({ coords: coords.subarray(0, 2 * n), res, ids: ids.subarray(0, n) }, agg);
+  }
+
+  static #fromPoints(points, options) {
+    ClusterIndex.#points = points;
     try {
-      return new ClusterIndex();
+      return new ClusterIndex(undefined, options);
     } finally {
       ClusterIndex.#points = null;
     }
@@ -775,7 +896,34 @@ export class ClusterIndex {
 
   /** Adds the cell `prefix` at `res`, made of the cells from `a` to `b`. */
   #add(candidates, prefix, res, a, b) {
-    candidates.add(prefix, res, b - a, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2));
+    candidates.add(prefix, res, b - a, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b);
+  }
+
+  /** What a view returns, with the properties of each cluster if there are any. */
+  #output(merged) {
+    const out = merged.output();
+    const agg = this.#aggregator;
+    if (!agg) return out;
+    const { c, members, offsets } = merged;
+    out.properties = new Array(merged.seeds.length);
+    const { start, end } = c;
+    const byStart = (x, y) => start[x] - start[y];
+    for (let m = 0; m < out.properties.length; m++) {
+      // The member cells' ranges, in order: neighbors are often next to
+      // each other, and are reduced as one range.
+      const cells = members.slice(offsets[m], offsets[m + 1]);
+      if (cells.length > 1) cells.sort(byStart);
+      let acc = null;
+      for (let t = 0; t < cells.length; ) {
+        const a = start[cells[t]];
+        let b = end[cells[t]];
+        for (t++; t < cells.length && start[cells[t]] === b; t++) b = end[cells[t]];
+        if (acc === null) acc = agg.range(a, b);
+        else agg.into(acc, a, b);
+      }
+      out.properties[m] = acc;
+    }
+    return out;
   }
 
   /** Calls `fn(prefix, start, end)` for each `res` cell of the cells from `a` to `b`. */
@@ -829,6 +977,8 @@ export class ClusterIndex {
       out.centers[2 * m] = Math.atan2(c.z[m], Math.hypot(c.x[m], c.y[m])) * DEG;
       out.centers[2 * m + 1] = Math.atan2(c.y[m], c.x[m]) * DEG;
     }
+    const agg = this.#aggregator;
+    if (agg) out.properties = c.start.map((a, m) => agg.range(a, c.end[m]));
     return out;
   }
 
@@ -859,7 +1009,7 @@ export class ClusterIndex {
         this.#split(a, b, res, (prefix, start, end) => this.#add(c, prefix, res, start, end));
       });
     }
-    return view.merge(c).output();
+    return this.#output(view.merge(c));
   }
 
   /**
@@ -903,6 +1053,6 @@ export class ClusterIndex {
     for (let r = 0; r < ranges.length; r += 2) {
       this.#split(ranges[r], ranges[r + 1], res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
     }
-    return cap.merge(c).output();
+    return this.#output(cap.merge(c));
   }
 }

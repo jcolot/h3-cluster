@@ -19,10 +19,47 @@ index.clusterView([45, -10, 50], 6);
 // @ts-expect-error: unknown renderer
 index.clusterGlobeView({ lat: 0, lng: 0, zoom: 1, width: 1, height: 1, renderer: 'cesium' });
 const cell: string = latLngToCell(48.85, 2.35, 9);
-const points = ClusterIndex.fromLatLngs(new Float64Array([48.85, 2.35]), 12);
+const points = ClusterIndex.fromLatLngs(new Float64Array([48.85, 2.35]), { res: 12 });
+// @ts-expect-error: no properties without reduce
+points.cluster(3).properties;
+// @ts-expect-error: options, not a resolution
+ClusterIndex.fromLatLngs([48.85, 2.35], 12);
 const ids: Uint32Array = points.members(points.cluster(3).cells[0]);
 points.members(cell);
 // @ts-expect-error: members takes one cell
 points.members([cell]);
+// Properties.
+const weights = [3, 4];
+const weighted = ClusterIndex.fromLatLngs([48.85, 2.35, 48.86, 2.36], {
+  map: (i) => ({ sum: weights[i], max: weights[i] }),
+  reduce: (acc, props) => {
+    acc.sum += props.sum;
+    acc.max = Math.max(acc.max, props.max);
+  },
+});
+const sum: number = weighted.clusterView([45, -10, 50, 10], 6).properties[0].sum;
+weighted.clusterGlobeView({ lat: 0, lng: 0, zoom: 1, width: 1, height: 1 }).properties[0].max satisfies number;
+const byCell = new ClusterIndex(cells, { map: (i) => ({ ids: [i] }), reduce: (acc, props) => void acc.ids.push(...props.ids) });
+byCell.cluster(2).properties[0].ids satisfies number[];
+new ClusterIndex(cells, {
+  map: (i) => ({ ids: [i] }),
+  // @ts-expect-error: props are read-only
+  reduce: (acc, props) => void (props.ids = acc.ids),
+});
+
+// GeoJSON.
+const airports = {
+  type: 'FeatureCollection' as const,
+  features: [{ type: 'Feature' as const, geometry: { type: 'Point' as const, coordinates: [2.55, 49.01] }, properties: { name: 'CDG', pax: 67 } }],
+};
+const geo = ClusterIndex.fromGeoJSON(airports, { map: (p) => ({ pax: p.pax }), reduce: (acc, p) => void (acc.pax += p.pax) });
+geo.clusterGlobe(0, 0, 180, 10).properties[0].pax satisfies number;
+const copied = ClusterIndex.fromGeoJSON(airports.features, { res: 9, reduce: (acc, p) => void (acc.pax += p.pax) });
+copied.cluster(0).properties[0].name satisfies string;
+// @ts-expect-error: no properties without reduce
+ClusterIndex.fromGeoJSON(airports).cluster(0).properties;
+// @ts-expect-error: map needs reduce
+ClusterIndex.fromGeoJSON(airports, { map: (p) => p });
+void sum;
 void n;
 void ids;

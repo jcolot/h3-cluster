@@ -46,6 +46,39 @@ export interface GlobeClusters extends ViewClusters {
   mergeRadius: number;
 }
 
+/**
+ * Adds `props`, of an input or of several, into `accumulated`, like
+ * supercluster's `reduce`. `accumulated` always comes from `map`, so it can
+ * be changed in any way; `props` must not be changed.
+ */
+export type Reduce<P> = (accumulated: P, props: Readonly<P>) => void;
+
+/** Properties of each cluster, from those of its cells or points. */
+export interface Aggregation<P extends object> {
+  /** Properties of the input at `index`, as a new object. */
+  map: (index: number) => P;
+  reduce: Reduce<P>;
+}
+
+export interface IndexOptions {
+  /** Resolution of the points' cells, 0 to 15 (default 15): the finest that can be clustered. */
+  res?: number;
+}
+
+/** A GeoJSON point, with coordinates [lng, lat]. Features without a geometry are left out. */
+export interface PointFeature<Q = any> {
+  geometry: { type: 'Point'; coordinates: ArrayLike<number> } | null;
+  properties: Q;
+}
+
+/** A GeoJSON FeatureCollection, or an array of features. */
+export type PointFeatures<Q = any> =
+  | ArrayLike<PointFeature<Q>>
+  | { type: 'FeatureCollection'; features: ArrayLike<PointFeature<Q>> };
+
+/** Results with the properties of each cluster, if the index has them. */
+export type WithProperties<T, P> = [P] extends [undefined] ? T : T & { properties: P[] };
+
 /** The H3 cell at `res` (0 to 15) that contains `lat`, `lng` (degrees), as a hex string, like h3-js. */
 export function latLngToCell(lat: number, lng: number, res: number): string;
 
@@ -59,17 +92,38 @@ export function cellToLatLng(cell: string | bigint): [lat: number, lng: number];
  */
 export function cluster(cells: Cells, res: number): Clusters;
 
-/** H3 cells or points, sorted once, to be clustered for any map view. */
-export class ClusterIndex {
-  /** Cells of any resolutions. Clusters can be at most as fine as the coarsest of them. */
-  constructor(cells: Cells);
+/**
+ * H3 cells or points, sorted once, to be clustered for any map view. `P`:
+ * the properties of each cluster, if there are any.
+ */
+export class ClusterIndex<P extends object | undefined = undefined> {
+  /**
+   * Cells of any resolutions. Clusters can be at most as fine as the
+   * coarsest of them. With `options`, each cluster has properties: those of
+   * its cells from `map(index)`, combined by `reduce`.
+   */
+  constructor(cells: Cells, options?: Aggregation<P & object>);
 
   /**
    * Indexes points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by
-   * their cell at `res` (default 15): the finest that can be clustered.
-   * Cluster centers are the mean of the points, not of their cells.
+   * their cell at `res`. Cluster centers are the mean of the points, not of
+   * their cells. `map(index)` and `reduce` give properties, as with the
+   * constructor.
    */
-  static fromLatLngs(coords: ArrayLike<number>, res?: number): ClusterIndex;
+  static fromLatLngs<P extends object>(coords: ArrayLike<number>, options: IndexOptions & Aggregation<P>): ClusterIndex<P>;
+  static fromLatLngs(coords: ArrayLike<number>, options?: IndexOptions): ClusterIndex;
+
+  /**
+   * Indexes GeoJSON points, like supercluster: `map(properties, index)` gives
+   * those of a feature, by default a copy of them, and `reduce` combines
+   * them. Members are positions in the features, counting those left out.
+   */
+  static fromGeoJSON<Q, P extends object>(
+    points: PointFeatures<Q>,
+    options: IndexOptions & { map: (properties: Q, index: number) => P; reduce: Reduce<P> },
+  ): ClusterIndex<P>;
+  static fromGeoJSON<Q>(points: PointFeatures<Q>, options: IndexOptions & { reduce: Reduce<NonNullable<Q>> }): ClusterIndex<NonNullable<Q>>;
+  static fromGeoJSON(points: PointFeatures, options?: IndexOptions): ClusterIndex;
 
   /**
    * Positions, in the input, of the cells or points inside `cell`: a cell of
@@ -83,7 +137,7 @@ export class ClusterIndex {
   readonly resolution: number;
 
   /** Groups the cells by their parent at `res`, in ascending cell order. */
-  cluster(res: number): Clusters;
+  cluster(res: number): WithProperties<Clusters, P>;
 
   /**
    * Clusters what a flat (Web Mercator) map shows, by distance on screen.
@@ -100,18 +154,18 @@ export class ClusterIndex {
     bounds: readonly [south: number, west: number, north: number, east: number],
     zoom: number,
     radius?: number,
-  ): ViewClusters;
+  ): WithProperties<ViewClusters, P>;
 
   /**
    * Clusters what a globe shows, by distance on the sphere: the circle of
    * `viewRadius` degrees around `lat`, `lng` (up to 180, the whole globe),
    * merging clusters within `mergeRadius` degrees.
    */
-  clusterGlobe(lat: number, lng: number, viewRadius: number, mergeRadius: number): ViewClusters;
+  clusterGlobe(lat: number, lng: number, viewRadius: number, mergeRadius: number): WithProperties<ViewClusters, P>;
 
   /**
    * Clusters what a globe map shows, with the merge distance in pixels. Tilt
    * and rotation are not taken into account.
    */
-  clusterGlobeView(view: GlobeView): GlobeClusters;
+  clusterGlobeView(view: GlobeView): WithProperties<GlobeClusters, P>;
 }

@@ -51,8 +51,9 @@ function group(cells, vectors, parentOf) {
   const clusters = new Map();
   cells.forEach((cell, i) => {
     const parent = parentOf(cell, i);
-    const c = clusters.get(parent) ?? { cell: parent, count: 0, sum: [0, 0, 0] };
+    const c = clusters.get(parent) ?? { cell: parent, count: 0, sum: [0, 0, 0], ids: [] };
     c.count++;
+    c.ids.push(i);
     c.sum = plus(c.sum, vectors[i]);
     clusters.set(parent, c);
   });
@@ -67,13 +68,14 @@ function merge(nodes, near, inside) {
   for (const s of nodes) {
     if (used.has(s)) continue;
     used.add(s);
-    const g = { cell: s.cell, count: s.count, sum: s.sum, members: [s.cell] };
+    const g = { cell: s.cell, count: s.count, sum: s.sum, members: [s.cell], ids: [...s.ids] };
     for (const o of nodes) {
       if (used.has(o) || !near(s, o)) continue;
       used.add(o);
       g.count += o.count;
       g.sum = plus(g.sum, o.sum);
       g.members.push(o.cell);
+      g.ids.push(...o.ids);
     }
     if (inside(g.sum)) out.push(g);
   }
@@ -198,6 +200,10 @@ function same(got, ref, label, index) {
     const members = got.memberCells.slice(got.memberOffsets[i], got.memberOffsets[i + 1]);
     assert.deepEqual(Array.from(members, hex).sort(), c.members.sort(), `${label}: members of ${c.cell}`);
     assert.equal(hex(members[0]), c.cell, `${label}: first member of ${c.cell}`);
+    const props = got.properties[i];
+    assert.deepEqual(props.ids.slice().sort((a, b) => a - b), c.ids.slice().sort((a, b) => a - b), `${label}: properties of ${c.cell}`);
+    assert.equal(props.n, c.count, `${label}: properties of ${c.cell}`);
+    assert.equal(props.max, Math.max(...c.ids.map(weight)), `${label}: properties of ${c.cell}`);
     if (i < 20) {
       const inside = members.reduce((n, cell) => n + index.members(cell).length, 0);
       assert.equal(inside, c.count, `${label}: members of the member cells of ${c.cell}`);
@@ -230,6 +236,17 @@ for (const [lat, lng] of [...spots, [65, 20], [0, -179.9], [89.9, 45]]) {
   globes.push([lat, lng, 180, 5], [lat, lng, 30, 0.5]);
 }
 
+// Properties of each cluster: its points or cells, and their maximum weight.
+const weight = (i) => (i * 7919) % 1009;
+const properties = {
+  map: (i) => ({ n: 1, ids: [i], max: weight(i) }),
+  reduce: (acc, props) => {
+    acc.n += props.n;
+    acc.ids.push(...props.ids);
+    acc.max = Math.max(acc.max, props.max);
+  },
+};
+
 const stats = { views: 0, shown: 0, merges: 0, globes: 0, globeShown: 0, globeMerges: 0, globeViews: 0 };
 for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'points'], [6, 'points']]) {
   const cells = Array.from({ length: N }, (_, i) => h3.latLngToCell(coords[2 * i], coords[2 * i + 1], fine));
@@ -241,11 +258,11 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     // precise close to the poles.
     lats = cells.map((c) => cellToLatLng(c)[0]);
     vectors = cells.map((c) => toVec(...cellToLatLng(c)));
-    index = new ClusterIndex(cells);
+    index = new ClusterIndex(cells, properties);
   } else {
     lats = cells.map((_, i) => coords[2 * i]);
     vectors = cells.map((_, i) => toVec(coords[2 * i], coords[2 * i + 1]));
-    index = ClusterIndex.fromLatLngs(coords, fine);
+    index = ClusterIndex.fromLatLngs(coords, { res: fine, ...properties });
   }
 
   for (const [bounds, zoom] of views) {
@@ -280,7 +297,7 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
         assert.ok(Math.abs(got.viewRadius - want.view) < 1e-9 * Math.max(1, want.view), `${label}: view ${got.viewRadius} != ${want.view}`);
         assert.ok(Math.abs(got.mergeRadius - want.merge) < 1e-12 * Math.max(1, want.merge), `${label}: merge ${got.mergeRadius} != ${want.merge}`);
         const plain = index.clusterGlobe(lat, lng, got.viewRadius, got.mergeRadius);
-        for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets']) {
+        for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets', 'properties']) {
           assert.deepEqual(Array.from(got[key]), Array.from(plain[key]), `${label}: ${key}`);
         }
         stats.globeViews++;
@@ -315,7 +332,10 @@ throws(() => index.clusterGlobeView({ ...at, radius: 'big' }), /view.radius/);
 throws(() => index.clusterGlobeView({ ...at, fov: 180 }), /view.fov/);
 throws(() => index.clusterGlobeView({ ...at, renderer: 'cesium' }), /view.renderer/);
 throws(() => index.clusterGlobeView({ ...at, renderer: 'toString' }), /view.renderer/);
-const empty = new ClusterIndex([]);
+assert.equal('properties' in index.clusterView([-90, -180, 90, 180], 0), false);
+assert.equal('properties' in index.clusterGlobe(0, 0, 180, 10), false);
+const empty = new ClusterIndex([], properties);
+assert.deepEqual(empty.clusterGlobe(0, 0, 180, 10).properties, []);
 assert.deepEqual(Array.from(empty.clusterView([-90, -180, 90, 180], 0).memberOffsets), [0]);
 assert.deepEqual(Array.from(empty.clusterGlobe(0, 0, 180, 10).memberOffsets), [0]);
 

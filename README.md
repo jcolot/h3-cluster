@@ -1,12 +1,13 @@
 # h3-cluster
 
 Cluster points or [H3](https://h3geo.org) cells for map markers, on flat maps and on globes, in plain JavaScript: no H3
-library, no WebAssembly, no dependencies, 11 KB gzipped.
+library, no WebAssembly, no dependencies, 12 KB gzipped.
 
 ```js
 import { ClusterIndex } from 'h3-cluster';
 
 const index = ClusterIndex.fromLatLngs(coords); // points: [lat, lng, lat, lng, ...]
+// or: ClusterIndex.fromGeoJSON(features)       // GeoJSON points
 // or: new ClusterIndex(cells)                  // H3 cells: BigUint64Array, hex strings or bigints
 
 // A flat (Web Mercator) map: bounds, zoom, merge radius in pixels.
@@ -27,6 +28,7 @@ for (let i = 0; i < globe.counts.length; i++) {
   the antimeridian or around a pole has its center where its cells are.
 - **Points or H3 cells.** Points are indexed by their H3 cell. Data already indexed by DuckDB, BigQuery, PostGIS or an
   API needs no coordinates. Each cluster is an H3 cell, and lists the cells it merged: expand it, or get its points.
+- **Properties.** Sums, maxima or anything else of each cluster's points, with `map` and `reduce` like supercluster.
 - **Fast to build.** The points are sorted once: about 1 s for a million, 4 times faster than supercluster (0.5 s
   from cells).
 - **Stable.** Clusters are made of fixed H3 cells, and a margin around the view keeps those inside it from changing
@@ -70,17 +72,48 @@ map.on('moveend', update);
 `clusterView` takes a zoom for 256-pixel tiles, like Leaflet and Google Maps: add 1 to the zoom of MapLibre and Mapbox,
 whose tiles are 512 pixels.
 
+## Properties
+
+Like supercluster, `map` gives the properties of a point, and `reduce` adds those of a point or of a group into a
+cluster's. Each result then has `properties`, one object per cluster:
+
+```js
+const airports = await (await fetch('airports.geojson')).json();
+const index = ClusterIndex.fromGeoJSON(airports, {
+  map: (props) => ({ passengers: props.passengers, busiest: props.passengers }),
+  reduce: (acc, props) => {
+    acc.passengers += props.passengers;
+    acc.busiest = Math.max(acc.busiest, props.busiest);
+  },
+});
+const { counts, properties } = index.clusterView(bounds, zoom);
+```
+
+`reduce` must give the same result in any grouping and order, like a sum or a maximum. The index reduces blocks of 16,
+256, 4096... points when it builds, so a cluster takes a few dozen `reduce` calls, however many points it has. `acc`
+always comes from a `map` call made for that cluster, so `reduce` can change anything in it, even arrays; `props`, which
+can be a block, must not be changed.
+
 ## API
 
-### `ClusterIndex.fromLatLngs(coords, res = 15)`
+### `ClusterIndex.fromLatLngs(coords, { res, map, reduce })`
 
-Sorts points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by their H3 cell at `res`: clusters can be at most
-that fine (`index.resolution`). Cluster centers are the mean of the points.
+Sorts points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by their H3 cell at `res` (default 15): clusters can
+be at most that fine (`index.resolution`). Cluster centers are the mean of the points. `map(index)` gives the
+properties of the point at `index`, as a new object.
 
-### `new ClusterIndex(cells)`
+### `ClusterIndex.fromGeoJSON(points, { res, map, reduce })`
+
+The same, for GeoJSON points: a FeatureCollection or an array of features, with coordinates `[lng, lat]`. Features
+without a geometry are left out; other geometries than Point are an error. `map(properties, index)` gives the
+properties of a feature; without it, `reduce` gets a copy of each feature's properties. Positions, as in `members`, are
+those of the features.
+
+### `new ClusterIndex(cells, { map, reduce })`
 
 Sorts `cells`: a `BigUint64Array`, or an array of hex strings or bigints. They can have any resolution; clusters can be
 at most as fine as the coarsest of them (`index.resolution`). Cluster centers are the mean of the cells' centers.
+`map(index)` gives the properties of the cell at `index`, as a new object.
 
 `index.length` is the number of points or cells. Every clustering method returns typed arrays, one entry per cluster:
 
@@ -91,6 +124,7 @@ at most as fine as the coarsest of them (`index.resolution`). Cluster centers ar
 | `centers` | `Float64Array`: `[lat, lng, lat, lng, ...]` in degrees, the mean position of its points on the sphere. |
 | `memberCells` | `BigUint64Array`: the cells the clusters merged, one cluster after the other (views only). |
 | `memberOffsets` | `Uint32Array`: cluster `i` owns `memberCells` from `memberOffsets[i]` to `memberOffsets[i + 1]`. |
+| `properties` | An array: the properties of each cluster, with `map` and `reduce`. |
 
 ### `index.clusterView(bounds, zoom, radius = 40)`
 
@@ -164,11 +198,13 @@ Node 22 on an Apple M1 Pro (`npm run bench`). PointIndex is the same algorithm, 
 | --- | --- | --- | --- |
 | Build, from points | 1.1 s | 0.72 s | 4.3 s |
 | Build, from res-15 cells | 0.5 s | | |
+| Build, from GeoJSON, with a sum and a maximum | 1.2 s | | 5.0 s |
 | Flat view, zoom 4–16 | 0.31–3.7 ms | 0.34–3.6 ms | 0.01–0.15 ms |
 | Globe view, zoom 0–16 | 0.17–8.8 ms | similar | no globe |
 
 supercluster merges the clusters of every zoom when it builds, so its views only look them up. Here, each view merges
-what it shows, a few thousand groups: a few milliseconds at most, once per map move.
+what it shows, a few thousand groups: a few milliseconds at most, once per map move. Properties add about 0.3 s to a
+build of 1M points, and up to about 1 ms to a view.
 
 `cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
 `cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.9 µs per point, like `h3-js`.
@@ -183,8 +219,10 @@ what it shows, a few thousand groups: a few milliseconds at most, once per map m
   vertices, around the pentagons, within 1e-10 degrees of the poles and the antimeridian. On a cell vertex exactly,
   rounding can pick another of the cells that share it;
 - grouping by parent against `h3-js`, for points, and for cells of one resolution or mixed ones, with their members;
-- views against brute force with `h3-js`, comparing every pair of clusters, for points and for cells: 870 flat views and
-  800 globes, from zoom 0 to 21, over the poles, the antimeridian and a pentagon; and the globe angles against the
+- properties, in order, for every cluster of indexes of 1 to 70,000 points, around each block size; and GeoJSON input
+  against the same points as coordinates;
+- views against brute force with `h3-js`, comparing every pair of clusters, for points and for cells, with each
+  cluster's properties: 870 flat views and 800 globes, from zoom 0 to 21, over the poles, the antimeridian and a pentagon; and the globe angles against the
   renderers' formulas, for 1400 globe views.
 
 ## License

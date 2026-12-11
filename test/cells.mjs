@@ -157,7 +157,7 @@ same(cluster(BigUint64Array.from(['85283473fffffff'].map(big)), 3), cluster([big
 
 // Points: clusters of their cells at `res`, centered on the points.
 for (const pointRes of [15, 7, 0]) {
-  const index = ClusterIndex.fromLatLngs(Float64Array.from(coords), pointRes);
+  const index = ClusterIndex.fromLatLngs(Float64Array.from(coords), { res: pointRes });
   assert.equal(index.resolution, pointRes);
   assert.equal(index.length, N);
   const hex = Array.from({ length: N }, (_, n) => h3.latLngToCell(coords[2 * n], coords[2 * n + 1], pointRes));
@@ -190,10 +190,95 @@ for (const pointRes of [15, 7, 0]) {
 }
 throws(() => ClusterIndex.fromLatLngs([0, 0, 1]), /flat \[lat, lng/);
 throws(() => ClusterIndex.fromLatLngs([0, 0, NaN, 1]), /point 1/);
-throws(() => ClusterIndex.fromLatLngs([0, 0], 16), /res must be/);
-throws(() => ClusterIndex.fromLatLngs([0, 0], 5).members(h3.latLngToCell(0, 0, 6)), /finer than the index/);
-throws(() => ClusterIndex.fromLatLngs([0, 0], 5).members('nope'), /nope is not an H3 cell/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], { res: 16 }), /res must be/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], 9), /options must be an object, like \{ res: 9 \}/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], { res: 5 }).members(h3.latLngToCell(0, 0, 6)), /finer than the index/);
+throws(() => ClusterIndex.fromLatLngs([0, 0], { res: 5 }).members('nope'), /nope is not an H3 cell/);
 assert.equal(ClusterIndex.fromLatLngs([]).length, 0);
+
+// Properties: reduced over any range of the sorted inputs, in order. Each
+// size around the block sizes (16, 256, 4096) splits ranges differently.
+for (const n of [1, 2, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097, 70000]) {
+  const points = new Float64Array(2 * n);
+  points.set(coords.slice(0, 2 * n));
+  for (let p = coords.length / 2; p < n; p++) points.set([rnd() * 180 - 90, rnd() * 360 - 180], 2 * p);
+  let maps = 0;
+  const index = ClusterIndex.fromLatLngs(points, {
+    res: 6,
+    map: (i) => {
+      maps++;
+      return { n: 1, ids: [i], max: (i * 7919) % 1000 };
+    },
+    reduce: (acc, props) => {
+      acc.n += props.n;
+      acc.ids.push(...props.ids); // accumulators are the user's own objects
+      acc.max = Math.max(acc.max, props.max);
+    },
+  });
+  // Building reduces blocks of 16, 256...: each starts with a map.
+  assert.ok(maps <= n + n / 15, `map is called ${maps} times to index ${n} points`);
+  // Inputs in sorted order: members of each base cell, in cell order.
+  const sorted = Array.from(index.cluster(0).cells).flatMap((c) => Array.from(index.members(c)));
+  for (let res = 0; res <= 6; res++) {
+    const label = `properties of ${n} points at res ${res}`;
+    const { counts, properties } = index.cluster(res);
+    assert.equal(properties.length, counts.length, label);
+    assert.deepEqual(properties.flatMap((p) => p.ids), sorted, label);
+    properties.forEach((p, k) => {
+      assert.equal(p.n, counts[k], label);
+      assert.equal(p.max, Math.max(...p.ids.map((i) => (i * 7919) % 1000)), label);
+    });
+  }
+  // Blocks are never handed out to be changed.
+  assert.deepEqual(index.cluster(0).properties.flatMap((p) => p.ids), sorted);
+  checked++;
+}
+assert.equal('properties' in ClusterIndex.fromLatLngs(coords).cluster(0), false);
+assert.equal('properties' in new ClusterIndex(['85283473fffffff']).cluster(0), false);
+{
+  const index = new ClusterIndex(['85283473fffffff', '8528340bfffffff'], { map: (i) => ({ i: [i] }), reduce: (a, b) => a.i.push(...b.i) });
+  assert.deepEqual(index.cluster(0).properties, [{ i: [1, 0] }]);
+}
+
+// GeoJSON: points as [lng, lat], features without a geometry are left out,
+// positions are those of the features.
+{
+  const features = [];
+  for (let n = 0; n < N; n++) {
+    features.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [coords[2 * n + 1], coords[2 * n]] }, properties: { w: n % 10 } });
+    if (n % 1000 === 0) features.push({ type: 'Feature', geometry: null, properties: { w: 1e6 } });
+  }
+  const ids = features.flatMap((f, i) => (f.geometry ? [i] : []));
+  const index = ClusterIndex.fromGeoJSON({ type: 'FeatureCollection', features }, { res: 9, reduce: (acc, p) => (acc.w += p.w) });
+  const plain = ClusterIndex.fromLatLngs(coords, { res: 9 });
+  assert.equal(index.length, N);
+  for (const res of [0, 4, 9]) {
+    const got = index.cluster(res);
+    same(got, plain.cluster(res), `GeoJSON, cluster res ${res}`, 0);
+    got.cells.slice(0, 50).forEach((c, k) => {
+      const members = Array.from(index.members(c));
+      assert.deepEqual(members, Array.from(plain.members(c), (p) => ids[p]), `GeoJSON members of ${c.toString(16)}`);
+      assert.equal(got.properties[k].w, members.reduce((w, i) => w + features[i].properties.w, 0));
+    });
+  }
+  let n = 0;
+  assert.ok(features.every((f) => f.properties.w === (f.geometry ? n++ % 10 : 1e6)), 'input properties are unchanged');
+  const custom = ClusterIndex.fromGeoJSON(features, { res: 9, map: (p, i) => ({ id: i, w: p.w }), reduce: (a, b) => (a.w += b.w) });
+  assert.deepEqual(custom.cluster(0).properties.map((p) => p.w), index.cluster(0).properties.map((p) => p.w));
+  assert.equal('properties' in ClusterIndex.fromGeoJSON(features).cluster(0), false);
+  assert.equal(ClusterIndex.fromGeoJSON([]).length, 0);
+  const point = (coordinates) => ({ type: 'Feature', geometry: { type: 'Point', coordinates }, properties: null });
+  assert.deepEqual(ClusterIndex.fromGeoJSON([point([1, 2])], { reduce: () => {} }).cluster(0).properties, [{}]);
+  throws(() => ClusterIndex.fromGeoJSON(null), /FeatureCollection/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0]), { geometry: { type: 'LineString', coordinates: [] } }]), /feature 1 is not a Point/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0]), point([0])]), /feature 1 has no finite coordinates/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { res: 16 }), /res must be/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { map: (p) => p }), /map needs options.reduce/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { map: 3, reduce: () => {} }), /map must be a function/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { reduce: 'sum' }), /reduce must be a function/);
+  throws(() => new ClusterIndex(['85283473fffffff'], { reduce: () => {} }), /map must be a function/);
+  throws(() => new ClusterIndex(['85283473fffffff'], 'sum'), /options must be an object/);
+}
 
 // Cells: members are positions in the input.
 {

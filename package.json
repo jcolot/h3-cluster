@@ -1,6 +1,6 @@
 {
   "name": "h3-cluster",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cluster points, GeoJSON or H3 cells for flat and globe maps, in plain JavaScript: no H3 library, no WebAssembly",
   "license": "BSD-3-Clause",
   "author": "Julien Colot",

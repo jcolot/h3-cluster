@@ -64,10 +64,11 @@ for (let f = 0; f < 20; f++) {
 }
 
 // Decoding state, reused for every cell: the digits as in the index, the ones
-// the position is computed from, and the position.
+// the position is computed from, and, for `encode`, the position. `decode`
+// keeps its position in local variables instead: V8 keeps those in registers,
+// while every access to these is a memory load or store (3× slower).
 const digits = new Uint8Array(16);
 const path = new Uint8Array(16);
-let face = 0;
 let i = 0;
 let j = 0;
 let k = 0;
@@ -112,44 +113,6 @@ function upAperture7(ccw) {
   normalize();
 }
 
-function rotate60(ccw) {
-  const a = i;
-  const b = j;
-  const c = k;
-  i = ccw ? a + c : a + b;
-  j = ccw ? a + b : b + c;
-  k = ccw ? b + c : a + c;
-  normalize();
-}
-
-/** Moves to the adjacent face if the position is past the edge of its own. */
-function adjustOverage(res, pent4) {
-  const max = MAX_DIM[res];
-  if (i + j + k <= max) return false;
-  let quadrant = 0; // ij
-  if (k > 0) {
-    if (j > 0) quadrant = 2; // jk
-    else {
-      quadrant = 1; // ki
-      if (pent4) {
-        // Rotate around the pentagon for its missing sequence.
-        i -= max;
-        rotate60(false);
-        i += max;
-      }
-    }
-  }
-  const o = 15 * face + 5 * quadrant;
-  face = NEIGHBORS[o];
-  for (let r = 0; r < NEIGHBORS[o + 4]; r++) rotate60(true);
-  const unit = UNIT_SCALE[res];
-  i += NEIGHBORS[o + 1] * unit;
-  j += NEIGHBORS[o + 2] * unit;
-  k += NEIGHBORS[o + 3] * unit;
-  normalize();
-  return true;
-}
-
 const firstAxe = (res) => {
   for (let r = 1; r <= res; r++) if (path[r]) return path[r];
   return 0;
@@ -181,40 +144,126 @@ export function parse(hi, lo, at) {
 }
 
 /**
- * Decodes the cell in `hi`, `lo` into `face`, `i`, `j`, `k`, and writes its
- * center as a unit vector at `out[o]`. Returns its resolution.
+ * Decodes the cell in `hi`, `lo` and writes its center as a unit vector at
+ * `out[o]`. Returns its resolution.
+ *
+ * The steps of `downAperture7`, `upAperture7` and `normalize` are inlined on
+ * local variables: see the note on the decoding state.
  */
 export function decode(hi, lo, at, out, o) {
   const res = parse(hi, lo, at);
   const base = (hi >>> 13) & 127;
   const pentagon = PENTAGONS.has(base);
-  face = BASE[4 * base];
-  i = BASE[4 * base + 1];
-  j = BASE[4 * base + 2];
-  k = BASE[4 * base + 3];
+  let face = BASE[4 * base];
+  let i = BASE[4 * base + 1];
+  let j = BASE[4 * base + 2];
+  let k = BASE[4 * base + 3];
+  let t, m;
+  // Down one resolution per digit: Class III rotates counterclockwise, Class
+  // II clockwise. Then the digit, and normalize.
   for (let r = 1; r <= res; r++) {
-    downAperture7(r % 2 === 1);
     const d = path[r];
-    i += (d >> 2) & 1;
-    j += (d >> 1) & 1;
-    k += d & 1;
-    normalize();
+    if (r & 1) {
+      t = 3 * i + j + ((d >> 2) & 1);
+      j = 3 * j + k + ((d >> 1) & 1);
+      k = i + 3 * k + (d & 1);
+    } else {
+      t = 3 * i + k + ((d >> 2) & 1);
+      k = j + 3 * k + (d & 1);
+      j = i + 3 * j + ((d >> 1) & 1);
+    }
+    i = t;
+    m = i < j ? (i < k ? i : k) : j < k ? j : k;
+    i -= m;
+    j -= m;
+    k -= m;
   }
 
   if (pentagon || res > 0 || i || j || k) {
-    const i0 = i;
-    const j0 = j;
-    const k0 = k;
-    const class3 = res % 2 === 1;
-    if (class3) downAperture7(false);
+    // Overage is checked at a Class II resolution: down one, clockwise.
+    const class3 = (res & 1) === 1;
+    let oi = i;
+    let oj = j;
+    let ok = k;
+    if (class3) {
+      t = 3 * oi + ok;
+      ok = oj + 3 * ok;
+      oj = oi + 3 * oj;
+      oi = t;
+      m = oi < oj ? (oi < ok ? oi : ok) : oj < ok ? oj : ok;
+      oi -= m;
+      oj -= m;
+      ok -= m;
+    }
     const res2 = class3 ? res + 1 : res;
-    if (adjustOverage(res2, pentagon && firstAxe(res) === 4)) {
-      if (pentagon) while (adjustOverage(res2, false));
-      if (class3) upAperture7(false);
-    } else if (class3) {
-      i = i0;
-      j = j0;
-      k = k0;
+    const max = MAX_DIM[res2];
+    const unit = UNIT_SCALE[res2];
+    // Past the edge of its face: move to the adjacent one. Around a pentagon
+    // that can take more than one move.
+    let pent4 = pentagon && firstAxe(res) === 4;
+    let moved = false;
+    while (oi + oj + ok > max) {
+      moved = true;
+      let quadrant = 0; // ij
+      if (ok > 0) {
+        if (oj > 0) quadrant = 2; // jk
+        else {
+          quadrant = 1; // ki
+          if (pent4) {
+            // Rotate around the pentagon for its missing sequence: 60°
+            // clockwise about (max, 0, 0).
+            oi -= max;
+            t = oi + oj;
+            oj += ok;
+            ok += oi;
+            oi = t;
+            m = oi < oj ? (oi < ok ? oi : ok) : oj < ok ? oj : ok;
+            oi = oi - m + max;
+            oj -= m;
+            ok -= m;
+          }
+        }
+      }
+      const n = 15 * face + 5 * quadrant;
+      face = NEIGHBORS[n];
+      // 60° counterclockwise rotations.
+      for (let r = NEIGHBORS[n + 4]; r > 0; r--) {
+        t = oi + ok;
+        ok += oj;
+        oj += oi;
+        oi = t;
+        m = oi < oj ? (oi < ok ? oi : ok) : oj < ok ? oj : ok;
+        oi -= m;
+        oj -= m;
+        ok -= m;
+      }
+      oi += NEIGHBORS[n + 1] * unit;
+      oj += NEIGHBORS[n + 2] * unit;
+      ok += NEIGHBORS[n + 3] * unit;
+      m = oi < oj ? (oi < ok ? oi : ok) : oj < ok ? oj : ok;
+      oi -= m;
+      oj -= m;
+      ok -= m;
+      if (!pentagon) break;
+      pent4 = false;
+    }
+    if (moved) {
+      if (class3) {
+        // Back up one resolution, clockwise. Never halfway: the numerators
+        // are integers.
+        const a = oi - ok;
+        const b = oj - ok;
+        oi = Math.round((2 * a + b) / 7);
+        oj = Math.round((3 * b - a) / 7);
+        ok = 0;
+        m = oi < oj ? (oi < 0 ? oi : 0) : oj < 0 ? oj : 0;
+        oi -= m;
+        oj -= m;
+        ok -= m;
+      }
+      i = oi;
+      j = oj;
+      k = ok;
     }
   }
 

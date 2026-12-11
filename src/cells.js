@@ -113,6 +113,79 @@ function upAperture7(ccw) {
   normalize();
 }
 
+// Position of a cell in closed form. The walk down the digits is linear: each
+// digit adds its unit vector (its bits are i, j, k), scaled and rotated by the
+// steps below it, and normalizing only removes (1, 1, 1) multiples. So the
+// position at `res` is the base cell's, at `res`, plus a sum over the digits,
+// which `decode` reads 3 at a time from tables. Unused digits add nothing.
+
+/** Into `i`, `j`, `k`: what digit `d` at res `r` alone adds to the IJK at res `n`. */
+function digitAt(n, r, d) {
+  i = (d >> 2) & 1;
+  j = (d >> 1) & 1;
+  k = d & 1;
+  for (let s = r + 1; s <= n; s++) downAperture7(s % 2 === 1);
+}
+
+/**
+ * CHUNK[3 * (512 * (5 * n + g) + v)]: IJK at res `n` of digits 3g + 1 to
+ * 3g + 3 when they read `v` (the first digit in the high bits). Digits past
+ * `n`, and invalid 7s, add nothing. Built for each `n` when first used
+ * (`BUILT`): all of it takes about 4 ms.
+ */
+const CHUNK = new Int32Array(16 * 5 * 512 * 3);
+const BUILT = new Uint8Array(16);
+function buildChunks(n) {
+  BUILT[n] = 1;
+  const unit = new Int32Array(16 * 8 * 3);
+  for (let r = 1; r <= n; r++) {
+    for (let d = 1; d < 7; d++) {
+      digitAt(n, r, d);
+      unit.set([i, j, k], 3 * (8 * r + d));
+    }
+  }
+  // Digit 0, digits past `n` and 7s are 0 in `unit`.
+  for (let g = 0; g < 5; g++) {
+    let o = 3 * 512 * (5 * n + g);
+    const r = 3 * (8 * (3 * g + 1));
+    for (let a = r; a < r + 24; a += 3) {
+      for (let b = r + 24; b < r + 48; b += 3) {
+        for (let c = r + 48; c < r + 72; c += 3) {
+          CHUNK[o++] = unit[a] + unit[b] + unit[c];
+          CHUNK[o++] = unit[a + 1] + unit[b + 1] + unit[c + 1];
+          CHUNK[o++] = unit[a + 2] + unit[b + 2] + unit[c + 2];
+        }
+      }
+    }
+  }
+}
+
+/** HOME[3 * (122 * n + base)]: the base cell's IJK at res `n`. */
+const HOME = new Int32Array(16 * 122 * 3);
+for (let b = 0; b < 122; b++) {
+  i = BASE[4 * b + 1];
+  j = BASE[4 * b + 2];
+  k = BASE[4 * b + 3];
+  for (let n = 0; n <= 15; n++) {
+    if (n > 0) downAperture7(n % 2 === 1);
+    HOME.set([i, j, k], 3 * (122 * n + b));
+  }
+}
+
+/**
+ * SEVENS[5 * res + g]: which digits of chunk `g` must be 7 (unused), as the
+ * low bit of each digit. `c & c >> 1 & c >> 2 & 0o111` gives the 7s of chunk `c`.
+ */
+const SEVENS = new Uint16Array(16 * 5);
+for (let n = 0; n <= 15; n++) {
+  for (let g = 0; g < 5; g++) {
+    for (let q = 0; q < 3; q++) if (3 * g + 1 + q > n) SEVENS[5 * n + g] |= 1 << (3 * (2 - q));
+  }
+}
+
+const IS_PENTAGON = new Uint8Array(128);
+for (const p of PENTAGONS) IS_PENTAGON[p] = 1;
+
 const firstAxe = (res) => {
   for (let r = 1; r <= res; r++) if (path[r]) return path[r];
   return 0;
@@ -147,37 +220,66 @@ export function parse(hi, lo, at) {
  * Decodes the cell in `hi`, `lo` and writes its center as a unit vector at
  * `out[o]`. Returns its resolution.
  *
- * The steps of `downAperture7`, `upAperture7` and `normalize` are inlined on
- * local variables: see the note on the decoding state.
+ * It checks the cell like `parse`, but does not fill `digits` and `path`.
+ * Its position is in closed form, from `CHUNK` and `HOME`, and the steps of
+ * `downAperture7`, `upAperture7` and `normalize` are inlined on local
+ * variables: see the note on the decoding state.
  */
 export function decode(hi, lo, at, out, o) {
-  const res = parse(hi, lo, at);
+  if (hi >>> 27 !== 1 || (hi >>> 24) & 7) throw new TypeError(`cells[${at}] is not an H3 cell`);
+  const res = (hi >>> 20) & 15;
   const base = (hi >>> 13) & 127;
-  const pentagon = PENTAGONS.has(base);
-  let face = BASE[4 * base];
-  let i = BASE[4 * base + 1];
-  let j = BASE[4 * base + 2];
-  let k = BASE[4 * base + 3];
-  let t, m;
-  // Down one resolution per digit: Class III rotates counterclockwise, Class
-  // II clockwise. Then the digit, and normalize.
-  for (let r = 1; r <= res; r++) {
-    const d = path[r];
-    if (r & 1) {
-      t = 3 * i + j + ((d >> 2) & 1);
-      j = 3 * j + k + ((d >> 1) & 1);
-      k = i + 3 * k + (d & 1);
-    } else {
-      t = 3 * i + k + ((d >> 2) & 1);
-      k = j + 3 * k + (d & 1);
-      j = i + 3 * j + ((d >> 1) & 1);
-    }
-    i = t;
-    m = i < j ? (i < k ? i : k) : j < k ? j : k;
-    i -= m;
-    j -= m;
-    k -= m;
+  if (base > 121) throw new TypeError(`cells[${at}] is not an H3 cell`);
+  // The 15 digits, 3 at a time: bits 36-44, 27-35, 18-26, 9-17 and 0-8.
+  const c0 = (hi >>> 4) & 511;
+  const c1 = ((lo >>> 27) | (hi << 5)) & 511;
+  const c2 = (lo >>> 18) & 511;
+  const c3 = (lo >>> 9) & 511;
+  const c4 = lo & 511;
+  // Digits past `res` must be 7, and the others must not.
+  const row = 5 * res;
+  if (
+    (c0 & (c0 >> 1) & (c0 >> 2) & 0o111) !== SEVENS[row] ||
+    (c1 & (c1 >> 1) & (c1 >> 2) & 0o111) !== SEVENS[row + 1] ||
+    (c2 & (c2 >> 1) & (c2 >> 2) & 0o111) !== SEVENS[row + 2] ||
+    (c3 & (c3 >> 1) & (c3 >> 2) & 0o111) !== SEVENS[row + 3] ||
+    (c4 & (c4 >> 1) & (c4 >> 2) & 0o111) !== SEVENS[row + 4]
+  ) {
+    throw new TypeError(`cells[${at}] is not an H3 cell`);
   }
+  if (BUILT[res] === 0) buildChunks(res);
+  let t = 1536 * row;
+  let i = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
+  t++;
+  let j = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
+  t++;
+  let k = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
+  const pentagon = IS_PENTAGON[base] === 1;
+  let first = 0;
+  if (pentagon) {
+    // The first digit that is not 0: 1 is the deleted sequence, and 5 rotates
+    // every digit 60° clockwise, so their sum too.
+    for (let r = 1; r <= res && !first; r++) {
+      const p = 3 * (15 - r);
+      first = (p >= 32 ? hi >>> (p - 32) : p > 29 ? (lo >>> p) | (hi << (32 - p)) : lo >>> p) & 7;
+    }
+    if (first === 1) throw new TypeError(`cells[${at}] is not an H3 cell`);
+    if (first === 5) {
+      t = i + j;
+      j += k;
+      k += i;
+      i = t;
+    }
+  }
+  t = 3 * (122 * res + base);
+  i += HOME[t];
+  j += HOME[t + 1];
+  k += HOME[t + 2];
+  let m = i < j ? (i < k ? i : k) : j < k ? j : k;
+  i -= m;
+  j -= m;
+  k -= m;
+  let face = BASE[4 * base];
 
   if (pentagon || res > 0 || i || j || k) {
     // Overage is checked at a Class II resolution: down one, clockwise.
@@ -200,7 +302,7 @@ export function decode(hi, lo, at, out, o) {
     const unit = UNIT_SCALE[res2];
     // Past the edge of its face: move to the adjacent one. Around a pentagon
     // that can take more than one move.
-    let pent4 = pentagon && firstAxe(res) === 4;
+    let pent4 = pentagon && first === 4;
     let moved = false;
     while (oi + oj + ok > max) {
       moved = true;
@@ -503,12 +605,13 @@ export function cluster(cells, res) {
   const index = new Map();
   const counts = [];
   let sums = new Float64Array(3 * 64);
+  const below = 2 ** (3 * (15 - res));
   each(cells, (hi, lo, n) => {
     const cellRes = decode(hi, lo, n, vector, 0);
     if (cellRes < res) throw new RangeError(`cells[${n}] is coarser than res ${res}`);
-    // Parent: base cell and the first `res` digits, as one number (< 2^52).
-    let key = (hi >>> 13) & 127;
-    for (let r = 1; r <= res; r++) key = key * 8 + digits[r];
+    // Parent: base cell and the first `res` digits, as one number (< 2^52):
+    // the low 52 bits of the cell, without the digits past `res`.
+    const key = Math.floor(((hi & 0xfffff) * 2 ** 32 + lo) / below);
     let c = index.get(key);
     if (c === undefined) {
       c = counts.length;

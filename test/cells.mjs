@@ -275,7 +275,7 @@ assert.equal('properties' in new ClusterIndex(['85283473fffffff']).cluster(0), f
   throws(() => ClusterIndex.fromGeoJSON([{ geometry: { type: 'MultiPoint', coordinates: [[0, 0], [1]] } }]), /feature 0 has no finite coordinates/);
 
   // minPoints, like with coordinates.
-  for (const [bounds, zoom] of [[[-90, -180, 90, 180], 2], [[30, -130, 45, -110], 6]]) {
+  for (const [bounds, zoom] of [[[-180, -90, 180, 90], 1], [[-130, 30, -110, 45], 5]]) {
     const got = ClusterIndex.fromGeoJSON(features, { res: 9, minPoints: 5, reduce: (acc, p) => (acc.w += p.w) }).clusterView(bounds, zoom);
     const want = ClusterIndex.fromLatLngs(coords, { res: 9, minPoints: 5 }).clusterView(bounds, zoom);
     for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets']) {
@@ -286,7 +286,7 @@ assert.equal('properties' in new ClusterIndex(['85283473fffffff']).cluster(0), f
 
   // GeoJSON output: clusters like supercluster's, single points as their features.
   const kinds = new Set();
-  for (const [bounds, zoom] of [[[-90, -180, 90, 180], 1], [[30, -130, 45, -110], 6], [[37.7, -122.5, 37.8, -122.4], 15]]) {
+  for (const [bounds, zoom] of [[[-180, -90, 180, 90], 0], [[-130, 30, -110, 45], 5], [[-122.5, 37.7, -122.4, 37.8], 14]]) {
     const index9 = ClusterIndex.fromGeoJSON(features, { res: 9, minPoints: 3, reduce: (acc, p) => (acc.w += p.w) });
     const got = index9.clusterView(bounds, zoom);
     const out = index9.features(got);
@@ -339,7 +339,7 @@ assert.equal('properties' in new ClusterIndex(['85283473fffffff']).cluster(0), f
     // A single point of a MultiPoint: its own coordinates, the feature's id and properties.
     const tagged = multi.map((f, i) => ({ ...f, id: `f${i}` }));
     const index = ClusterIndex.fromGeoJSON(tagged, { res: 15, minPoints: 1000 });
-    const view = index.clusterView([-90, -180, 90, 180], 3);
+    const view = index.clusterView([-180, -90, 180, 90], 2);
     let alone = 0;
     index.features(view).forEach((f, i) => {
       if (view.counts[i] > 1) return;

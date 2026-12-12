@@ -76,16 +76,18 @@ const [scMs, sc] = time(() => new Supercluster({ radius: RADIUS, extent: 256, ma
 
 console.log(`${N / 1e6}M points, ${WIDTH} × ${HEIGHT} window, ${RADIUS} px radius, Node ${process.version}\n`);
 console.log(`build: h3-cluster ${indexMs.toFixed(0)} ms (${cellsMs.toFixed(0)} ms from the cells), PointIndex ${pointMs.toFixed(0)} ms, supercluster ${scMs.toFixed(0)} ms (from GeoJSON)\n`);
-console.log('flat map (zoom with 256-pixel tiles)');
+console.log('flat map (MapLibre zoom, with 512-pixel tiles)');
 console.log(row(['zoom', 'clusters', 'h3-cluster', 'PointIndex', 'supercluster']));
-for (let zoom = 4; zoom <= 16; zoom++) {
-  const bounds = view(zoom);
+for (let zoom = 3; zoom <= 15; zoom++) {
+  // PointIndex and supercluster (extent 256) take zooms of 256-pixel tiles.
+  const bounds = view(zoom + 1);
   const [south, west, north, east] = bounds;
-  const n = index.clusterView(bounds, zoom, RADIUS).counts.length;
+  const box = [west, south, east, north];
+  const n = index.clusterView(box, zoom, RADIUS).counts.length;
   console.log(row([zoom, n,
-    ms(median(() => index.clusterView(bounds, zoom, RADIUS))),
-    ms(median(() => points.clusterView(bounds, zoom, RADIUS))),
-    ms(median(() => sc.getClusters([west, south, east, north], zoom)))]));
+    ms(median(() => index.clusterView(box, zoom, RADIUS))),
+    ms(median(() => points.clusterView(bounds, zoom + 1, RADIUS))),
+    ms(median(() => sc.getClusters(box, zoom + 1)))]));
 }
 
 // PointIndex has globe views from h3o-wasm 0.12; supercluster has none.

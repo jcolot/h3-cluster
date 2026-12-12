@@ -407,17 +407,18 @@ const at = new Float64Array(2);
 /** A Web Mercator map. */
 class View {
   constructor(bounds, zoom, radius) {
-    if ((!Array.isArray(bounds) && !ArrayBuffer.isView(bounds)) || bounds.length !== 4) {
-      throw new TypeError('bounds must be [south, west, north, east]');
-    }
-    const [south, west, north, east] = Array.from(bounds, Number);
+    // [west, south, east, north], or MapLibre's [[west, south], [east, north]].
+    const list = Array.isArray(bounds) || ArrayBuffer.isView(bounds) ? bounds : null;
+    const nested = list?.length === 2 && Array.isArray(list[0]) && Array.isArray(list[1]) && list[0].length === 2 && list[1].length === 2;
+    if (!nested && list?.length !== 4) throw new TypeError('bounds must be [west, south, east, north]');
+    const [west, south, east, north] = Array.from(nested ? [...list[0], ...list[1]] : list, Number);
     if (![south, west, north, east].every(Number.isFinite) || south > north) {
-      throw new RangeError('bounds must be [south, west, north, east], with south <= north');
+      throw new RangeError('bounds must be [west, south, east, north], with south <= north');
     }
-    if (!(zoom >= 0 && zoom <= 30)) throw new RangeError('zoom must be between 0 and 30');
+    if (!(zoom >= -5 && zoom <= 30)) throw new RangeError('zoom must be between -5 and 30');
     if (!(Number.isFinite(radius) && radius >= 1)) throw new RangeError('radius must be a number of pixels >= 1');
 
-    this.radius = radius / (256 * 2 ** zoom);
+    this.radius = radius / (512 * 2 ** zoom);
     const width = (east < west ? remEuclid(east - west, 360) : east - west) / 360;
     this.bounds = new Area(west / 360 + 0.5, width, mercatorY(north), mercatorY(south));
     const pad = PADDING * this.radius;
@@ -1198,10 +1199,12 @@ export class ClusterIndex {
   /**
    * Clusters what a flat (Web Mercator) map shows, by distance on screen.
    *
-   * `bounds` is [south, west, north, east] in degrees. It can cross the
-   * antimeridian, as `west > east` or with longitudes beyond 180. `zoom`
-   * assumes a world of 256 pixels at zoom 0, like Leaflet and Google Maps:
-   * add 1 to the zoom of maps with 512-pixel tiles, like MapLibre and Mapbox.
+   * `bounds` is [west, south, east, north] in degrees, like GeoJSON and
+   * supercluster, or [[west, south], [east, north]] like MapLibre's
+   * `getBounds().toArray()`. It can cross the antimeridian, as `west > east`
+   * or with longitudes beyond 180. `zoom` is for 512-pixel tiles, like
+   * MapLibre, Mapbox and `clusterGlobeView`: subtract 1 from the zoom of maps
+   * with 256-pixel tiles, like Leaflet and Google Maps.
    *
    * From the largest to the smallest, each cluster absorbs those within
    * `radius` pixels (default 40). Clusters are returned in that order, if

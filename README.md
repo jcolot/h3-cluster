@@ -10,8 +10,8 @@ const index = ClusterIndex.fromLatLngs(coords); // points: [lat, lng, lat, lng, 
 // or: ClusterIndex.fromGeoJSON(features)       // GeoJSON points
 // or: new ClusterIndex(cells)                  // H3 cells: BigUint64Array, hex strings or bigints
 
-// A flat (Web Mercator) map: bounds, zoom, merge radius in pixels.
-const flat = index.clusterView([south, west, north, east], zoom, 40);
+// A flat (Web Mercator) map: bounds, MapLibre zoom, merge radius in pixels.
+const flat = index.clusterView([west, south, east, north], zoom, 40);
 
 // A globe map, as MapLibre, Mapbox or deck.gl draw it.
 const globe = index.clusterGlobeView({ lat, lng, zoom, width, height, radius: 40 });
@@ -54,10 +54,9 @@ function update() {
   const { lat, lng } = map.getCenter();
   const zoom = map.getZoom();
   const { clientWidth: width, clientHeight: height } = map.getContainer();
-  const bounds = map.getBounds();
   clusters = map.getProjection()?.type === 'globe'
     ? index.clusterGlobeView({ lat, lng, zoom, width, height, renderer: 'maplibre' })
-    : index.clusterView([bounds.getSouth(), bounds.getWest(), bounds.getNorth(), bounds.getEast()], zoom + 1);
+    : index.clusterView(map.getBounds().toArray(), zoom);
   // Like supercluster's getClusters: clusters with point_count, and the points' own features.
   map.getSource('clusters').setData({ type: 'FeatureCollection', features: index.features(clusters) });
 }
@@ -72,8 +71,8 @@ map.on('click', 'clusters', (e) => {
 
 `cluster_id` is the cluster's position in the result: keep the latest result to look its points up.
 
-`clusterView` takes a zoom for 256-pixel tiles, like Leaflet and Google Maps: add 1 to the zoom of MapLibre and Mapbox,
-whose tiles are 512 pixels.
+`clusterView` and `clusterGlobeView` take MapLibre's zoom, for 512-pixel tiles, like Mapbox and deck.gl: with Leaflet or
+Google Maps, whose tiles are 256 pixels, subtract 1.
 
 ## Properties
 
@@ -137,8 +136,9 @@ use it.
 
 ### `index.clusterView(bounds, zoom, radius = 40)`
 
-Clusters what a flat (Web Mercator) map shows. `bounds` is `[south, west, north, east]` in degrees, and can cross the
-antimeridian (`west > east`, or longitudes beyond 180). `zoom` is for 256-pixel tiles.
+Clusters what a flat (Web Mercator) map shows. `bounds` is `[west, south, east, north]` in degrees, like GeoJSON and
+supercluster, or `[[west, south], [east, north]]` like MapLibre's `getBounds().toArray()`. It can cross the antimeridian
+(`west > east`, or longitudes beyond 180). `zoom` is for 512-pixel tiles, like MapLibre's: subtract 1 for Leaflet.
 
 From the largest to the smallest, each cluster absorbs those within `radius` pixels. Clusters are returned in that
 order, if their center is in `bounds`.
@@ -223,7 +223,7 @@ Node 22 on an Apple M1 Pro (`npm run bench`). PointIndex is the same algorithm, 
 | Build, from points | 1.1 s | 0.72 s | 4.3 s |
 | Build, from res-15 cells | 0.5 s | | |
 | Build, from GeoJSON, with a sum and a maximum | 1.2 s | | 5.0 s |
-| Flat view, zoom 4–16 | 0.31–3.7 ms | 0.34–3.6 ms | 0.01–0.15 ms |
+| Flat view, MapLibre zoom 3–15 | 0.31–3.7 ms | 0.34–3.6 ms | 0.01–0.15 ms |
 | Globe view, zoom 0–16 | 0.17–8.8 ms | similar | no globe |
 
 supercluster merges the clusters of every zoom when it builds, so its views only look them up. Here, each view merges

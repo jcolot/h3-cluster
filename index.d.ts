@@ -1,6 +1,11 @@
 /** H3 cells: a BigUint64Array, or an array of hex strings or bigints. */
 export type Cells = BigUint64Array | ArrayLike<string | bigint>;
 
+/** A box on a flat map, in degrees: [west, south, east, north], or [[west, south], [east, north]]. */
+export type Bounds =
+  | readonly [west: number, south: number, east: number, north: number]
+  | readonly [southWest: readonly [lng: number, lat: number], northEast: readonly [lng: number, lat: number]];
+
 /** One entry per cluster, in the same order in every array. */
 export interface Clusters {
   /** H3 cell of each cluster. */
@@ -207,16 +212,18 @@ export class ClusterIndex<P extends object | undefined = undefined> {
   /**
    * Clusters what a flat (Web Mercator) map shows, by distance on screen.
    *
-   * @param bounds [south, west, north, east] in degrees. It can cross the
-   *   antimeridian, as `west > east` or with longitudes beyond 180.
-   * @param zoom For a world of 256 pixels at zoom 0, like Leaflet and Google
-   *   Maps: add 1 to the zoom of maps with 512-pixel tiles, like MapLibre and
-   *   Mapbox.
+   * @param bounds [west, south, east, north] in degrees, like GeoJSON and
+   *   supercluster, or [[west, south], [east, north]] like MapLibre's
+   *   `getBounds().toArray()`. It can cross the antimeridian, as
+   *   `west > east` or with longitudes beyond 180.
+   * @param zoom For 512-pixel tiles, like MapLibre, Mapbox and
+   *   `clusterGlobeView`: subtract 1 from the zoom of maps with 256-pixel
+   *   tiles, like Leaflet and Google Maps.
    * @param radius Merge distance in pixels (default 40). From the largest to
    *   the smallest, each cluster absorbs those within it.
    */
   clusterView(
-    bounds: readonly [south: number, west: number, north: number, east: number],
+    bounds: Bounds,
     zoom: number,
     radius?: number,
   ): WithProperties<ViewClusters, P>;

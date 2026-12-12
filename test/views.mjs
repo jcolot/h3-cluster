@@ -235,6 +235,17 @@ function same(got, ref, label, index) {
   });
 }
 
+/**
+ * `clusterView` for a view as the references take it: [south, west, north,
+ * east] and a zoom with 256-pixel tiles, here [west, south, east, north] and
+ * 512-pixel tiles; every other view as MapLibre's [[west, south], [east, north]].
+ */
+let flatCalls = 0;
+function flat(index, [south, west, north, east], zoom, radius) {
+  const bounds = flatCalls++ % 2 ? [west, south, east, north] : [[west, south], [east, north]];
+  return index.clusterView(bounds, zoom - 1, radius);
+}
+
 // Map windows of 1280 x 800 pixels around each spot, and some odd ones.
 const views = [];
 for (const [lat, lng] of [...spots, [65, 20], [0, -179.9]]) {
@@ -293,7 +304,7 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     for (const radius of [40, 90]) {
       const label = `${kind} res ${fine}, view ${bounds} z${zoom} r${radius}`;
       const want = referenceView(cells, vectors, lats, fine, bounds, zoom, radius);
-      same(index.clusterView(bounds, zoom, radius), want, label, index);
+      same(flat(index, bounds, zoom, radius), want, label, index);
       stats.views++;
       stats.shown += want.length;
       stats.merges += want.reduce((n, c) => n + c.members.length - 1, 0);
@@ -315,7 +326,7 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     // 1 and 2 change nothing.
     const one = withMinPoints(1);
     for (const [bounds, zoom] of views.filter((_, v) => v % 4 === 0)) {
-      const [got, plain] = [one.clusterView(bounds, zoom, 40), index.clusterView(bounds, zoom, 40)];
+      const [got, plain] = [flat(one, bounds, zoom, 40), flat(index, bounds, zoom, 40)];
       for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets', 'properties']) {
         assert.deepEqual(Array.from(got[key]), Array.from(plain[key]), `${kind} res ${fine}, minPoints 1, view ${bounds} z${zoom}: ${key}`);
       }
@@ -326,7 +337,7 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     for (const [bounds, zoom] of views.filter((_, v) => v % (minPoints < 10 ? 2 : 4) === 0)) {
       const label = `${kind} res ${fine}, minPoints ${minPoints}, view ${bounds} z${zoom}`;
       const want = referenceView(cells, vectors, lats, fine, bounds, zoom, 40, minPoints);
-      same(small.clusterView(bounds, zoom, 40), want, label, small);
+      same(flat(small, bounds, zoom, 40), want, label, small);
       stats.minViews++;
       stats.alone += want.filter((c) => c.point).length;
     }
@@ -365,11 +376,14 @@ assert.ok(stats.merges > 0 && stats.globeMerges > 0 && stats.alone > 0);
 // Errors and edge cases.
 const index = new ClusterIndex([h3.latLngToCell(0, 0, 9)]);
 const throws = (fn, re) => assert.throws(fn, (e) => re.test(String(e)));
-throws(() => index.clusterView([0, 0, 1], 3), /bounds/);
+throws(() => index.clusterView([0, 0, 1], 3), /bounds must be \[west, south, east, north\]/);
 throws(() => index.clusterView('0,0,1,1', 3), /bounds/);
-throws(() => index.clusterView([1, 0, 0, 1], 3), /south <= north/);
-throws(() => index.clusterView([0, NaN, 1, 1], 3), /bounds/);
+throws(() => index.clusterView([[0, 0], [1]], 3), /bounds/);
+throws(() => index.clusterView([0, 1, 1, 0], 3), /south <= north/);
+throws(() => index.clusterView([[0, 1], [1, 0]], 3), /south <= north/);
+throws(() => index.clusterView([NaN, 0, 1, 1], 3), /bounds/);
 throws(() => index.clusterView([0, 0, 1, 1], 31), /zoom/);
+throws(() => index.clusterView([0, 0, 1, 1], -6), /zoom/);
 throws(() => index.clusterView([0, 0, 1, 1], 3, 0.5), /radius/);
 throws(() => index.clusterGlobe(91, 0, 10, 1), /lat/);
 throws(() => index.clusterGlobe(0, NaN, 10, 1), /lat/);
@@ -387,26 +401,26 @@ throws(() => index.clusterGlobeView({ ...at, radius: 'big' }), /view.radius/);
 throws(() => index.clusterGlobeView({ ...at, fov: 180 }), /view.fov/);
 throws(() => index.clusterGlobeView({ ...at, renderer: 'cesium' }), /view.renderer/);
 throws(() => index.clusterGlobeView({ ...at, renderer: 'toString' }), /view.renderer/);
-assert.equal('properties' in index.clusterView([-90, -180, 90, 180], 0), false);
+assert.equal('properties' in index.clusterView([-180, -90, 180, 90], 0), false);
 assert.equal('properties' in index.clusterGlobe(0, 0, 180, 10), false);
 throws(() => new ClusterIndex([], { minPoints: 0 }), /minPoints/);
 throws(() => ClusterIndex.fromLatLngs([], { minPoints: 2.5 }), /minPoints/);
 throws(() => ClusterIndex.fromGeoJSON([], { minPoints: '3' }), /minPoints/);
 {
-  const flat = index.clusterView([-90, -180, 90, 180], 0);
-  throws(() => index.leaves(flat, 1), /cluster 1 is not in clusters/);
-  throws(() => index.leaves(flat, -1), /cluster -1/);
-  throws(() => index.leaves(flat, 0, -1), /limit/);
-  throws(() => index.leaves(flat, 0, 10, 0.5), /offset/);
+  const world = index.clusterView([-180, -90, 180, 90], 0);
+  throws(() => index.leaves(world, 1), /cluster 1 is not in clusters/);
+  throws(() => index.leaves(world, -1), /cluster -1/);
+  throws(() => index.leaves(world, 0, -1), /limit/);
+  throws(() => index.leaves(world, 0, 10, 0.5), /offset/);
   throws(() => index.leaves(null, 0), /clusters must be/);
-  assert.deepEqual(Array.from(index.leaves(flat, 0)), [0]);
-  assert.deepEqual(Array.from(index.leaves(flat, 0, 0)), []);
-  assert.deepEqual(Array.from(index.leaves(flat, 0, 10, 5)), []);
+  assert.deepEqual(Array.from(index.leaves(world, 0)), [0]);
+  assert.deepEqual(Array.from(index.leaves(world, 0, 0)), []);
+  assert.deepEqual(Array.from(index.leaves(world, 0, 10, 5)), []);
   assert.deepEqual(Array.from(index.leaves(index.cluster(3), 0)), [0]);
 }
 const empty = new ClusterIndex([], properties);
 assert.deepEqual(empty.clusterGlobe(0, 0, 180, 10).properties, []);
-assert.deepEqual(Array.from(empty.clusterView([-90, -180, 90, 180], 0).memberOffsets), [0]);
+assert.deepEqual(Array.from(empty.clusterView([-180, -90, 180, 90], 0).memberOffsets), [0]);
 assert.deepEqual(Array.from(empty.clusterGlobe(0, 0, 180, 10).memberOffsets), [0]);
 
 console.log(`clusterView matches brute force (${stats.views} views, ${stats.shown} clusters, ${stats.merges} merges).`);

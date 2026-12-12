@@ -60,14 +60,30 @@ export interface Aggregation<P extends object> {
   reduce: Reduce<P>;
 }
 
-export interface IndexOptions {
+export interface ClusterOptions {
+  /**
+   * Minimum size of a cluster (default 2), like supercluster's: views show
+   * clusters of fewer points or cells as their points or cells, those inside
+   * the view, each with a count of 1.
+   */
+  minPoints?: number;
+}
+
+export interface IndexOptions extends ClusterOptions {
   /** Resolution of the points' cells, 0 to 15 (default 15): the finest that can be clustered. */
   res?: number;
 }
 
-/** A GeoJSON point, with coordinates [lng, lat]. Features without a geometry are left out. */
+/**
+ * A GeoJSON point, with coordinates [lng, lat], or a MultiPoint: one point
+ * per coordinate, each with the feature's properties. Features without a
+ * geometry are left out.
+ */
 export interface PointFeature<Q = any> {
-  geometry: { type: 'Point'; coordinates: ArrayLike<number> } | null;
+  geometry:
+    | { type: 'Point'; coordinates: ArrayLike<number> }
+    | { type: 'MultiPoint'; coordinates: ArrayLike<ArrayLike<number>> }
+    | null;
   properties: Q;
 }
 
@@ -75,6 +91,37 @@ export interface PointFeature<Q = any> {
 export type PointFeatures<Q = any> =
   | ArrayLike<PointFeature<Q>>
   | { type: 'FeatureCollection'; features: ArrayLike<PointFeature<Q>> };
+
+/** What supercluster gives each cluster feature. */
+export interface ClusterTags {
+  cluster: true;
+  /** Position of the cluster in the result it comes from, for `leaves`. */
+  cluster_id: number;
+  point_count: number;
+  /** Like supercluster: 999, "1.5k", "13k". */
+  point_count_abbreviated: number | string;
+}
+
+/** A cluster of 2 or more, as a GeoJSON point. */
+export interface ClusterFeature<P> {
+  type: 'Feature';
+  /** The same as `cluster_id`. */
+  id: number;
+  properties: ([P] extends [undefined] ? {} : P) & ClusterTags;
+  geometry: { type: 'Point'; coordinates: [lng: number, lat: number] };
+}
+
+/**
+ * A single point or cell: its feature, from `fromGeoJSON` (a point of a
+ * MultiPoint has its own coordinates); otherwise a feature whose `id` is its
+ * position in the input, with its properties.
+ */
+export interface LeafFeature {
+  type: 'Feature';
+  id?: number | string;
+  properties: any;
+  geometry: { type: 'Point'; coordinates: ArrayLike<number> };
+}
 
 /** Results with the properties of each cluster, if the index has them. */
 export type WithProperties<T, P> = [P] extends [undefined] ? T : T & { properties: P[] };
@@ -102,7 +149,8 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    * coarsest of them. With `options`, each cluster has properties: those of
    * its cells from `map(index)`, combined by `reduce`.
    */
-  constructor(cells: Cells, options?: Aggregation<P & object>);
+  constructor(cells: Cells, options: ClusterOptions & Aggregation<P & object>);
+  constructor(cells: Cells, options?: ClusterOptions);
 
   /**
    * Indexes points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by
@@ -116,7 +164,8 @@ export class ClusterIndex<P extends object | undefined = undefined> {
   /**
    * Indexes GeoJSON points, like supercluster: `map(properties, index)` gives
    * those of a feature, by default a copy of them, and `reduce` combines
-   * them. Members are positions in the features, counting those left out.
+   * them. Members are positions in the features, counting those left out:
+   * the points of a MultiPoint all have its position.
    */
   static fromGeoJSON<Q, P extends object>(
     points: PointFeatures<Q>,
@@ -130,6 +179,22 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    * a cluster, or of `memberCells`. It must be at most as fine as the index.
    */
   members(cell: string | bigint): Uint32Array;
+
+  /**
+   * Positions, in the input, of the points or cells of cluster `i` of
+   * `clusters`, a result of this index: `limit` of them (default 10,
+   * Infinity for all), after skipping `offset`, in cell order. A copy of a
+   * result, such as one from a worker, uses its `memberCells`: a point shown
+   * alone by `minPoints` then gives all those of its cell.
+   */
+  leaves(clusters: Clusters, i: number, limit?: number, offset?: number): Uint32Array;
+
+  /**
+   * `clusters` as GeoJSON point features, like supercluster's getClusters:
+   * clusters of 2 or more with supercluster's properties, and the single
+   * points or cells.
+   */
+  features(clusters: Clusters): Array<ClusterFeature<P> | LeafFeature>;
 
   /** Number of cells. */
   readonly length: number;

@@ -201,6 +201,20 @@ function resolutionOption(options) {
   return res;
 }
 
+/** `options.minPoints`: 2 by default. */
+function minPointsOption(options) {
+  const minPoints = options?.minPoints ?? 2;
+  if (!Number.isInteger(minPoints) || minPoints < 1) throw new RangeError('minPoints must be an integer >= 1');
+  return minPoints;
+}
+
+/** Like supercluster's `point_count_abbreviated`. */
+function abbreviated(count) {
+  if (count >= 10000) return `${Math.round(count / 1000)}k`;
+  if (count >= 1000) return `${Math.round(count / 100) / 10}k`;
+  return count;
+}
+
 /** Like Rust's `rem_euclid`. */
 function remEuclid(x, m) {
   const r = x % m;
@@ -295,6 +309,8 @@ class Merged {
     this.z = [];
     this.members = [];
     this.offsets = [0];
+    /** For each cluster, the sorted position of its point if it is one shown alone, or -1. */
+    this.points = [];
   }
 
   start(seed) {
@@ -322,6 +338,7 @@ class Merged {
       return;
     }
     this.seeds.push(this.seed);
+    this.points.push(-1);
     this.count.push(this.n);
     this.x.push(this.sx);
     this.y.push(this.sy);
@@ -443,8 +460,18 @@ class View {
     return latInside && lngInside ? FULL : PARTIAL;
   }
 
-  /** Merges the candidates by distance on the map, largest first. */
-  merge(c) {
+  /** Whether the sum of unit vectors x, y, z is inside the view. */
+  inside(x, y, z) {
+    position(x, y, z, at);
+    return this.bounds.contains(at[0], at[1]);
+  }
+
+  /**
+   * Merges the candidates by distance on the map, largest first. Clusters
+   * of 2 to `minPoints - 1` are kept wherever their center is: their
+   * points are shown one by one, if inside the view.
+   */
+  merge(c, minPoints) {
     const { padded, radius } = this;
     const kept = [];
     const xs = [];
@@ -537,8 +564,7 @@ class View {
           }
         }
       }
-      position(out.sx, out.sy, out.sz, at);
-      out.end(this.bounds.contains(at[0], at[1]));
+      out.end((out.n > 1 && out.n < minPoints) || this.inside(out.sx, out.sy, out.sz));
     }
     return out;
   }
@@ -649,8 +675,15 @@ class Cap {
     return distance + reach <= this.padded ? FULL : PARTIAL;
   }
 
-  /** Merges the candidates by distance on the sphere, largest first. */
-  merge(c) {
+  /** Whether the sum of unit vectors x, y, z is inside the view. */
+  inside(x, y, z) {
+    const norm = Math.sqrt(x * x + y * y + z * z);
+    const [cx, cy, cz] = this.center;
+    return norm > 0 && distance2(x / norm, y / norm, z / norm, cx, cy, cz) <= this.view2;
+  }
+
+  /** Merges the candidates by distance on the sphere, largest first, like `View.merge`. */
+  merge(c, minPoints) {
     const [cx, cy, cz] = this.center;
     const kept = [];
     const ux = [];
@@ -709,8 +742,7 @@ class Cap {
           }
         }
       }
-      const norm = Math.sqrt(out.sx * out.sx + out.sy * out.sy + out.sz * out.sz);
-      out.end(norm > 0 && distance2(out.sx / norm, out.sy / norm, out.sz / norm, cx, cy, cz) <= this.view2);
+      out.end((out.n > 1 && out.n < minPoints) || this.inside(out.sx, out.sy, out.sz));
     }
     return out;
   }
@@ -725,8 +757,17 @@ export class ClusterIndex {
   #sums;
   /** Properties of ranges of cells, if there are any. */
   #aggregator = null;
+  /** Clusters of fewer points or cells are shown as their points or cells. */
+  #minPoints;
+  /** GeoJSON features, from `fromGeoJSON`. */
+  #features = null;
+  /** For a MultiPoint index, the point, in `#coords`, of each sorted position. */
+  #points = null;
+  #coords = null;
+  /** For each result of this index: `ranges(i)`, the sorted inputs of cluster `i`. */
+  #results = new WeakMap();
   /** Points for the constructor, from `fromLatLngs` and `fromGeoJSON`. */
-  static #points = null;
+  static #input = null;
 
   /**
    * @param {BigUint64Array | ArrayLike<string | bigint>} cells H3 cells, of any resolutions.
@@ -734,11 +775,13 @@ export class ClusterIndex {
    * @param {{ map: (index: number) => object, reduce: (acc: object, props: object) => void }} [options]
    *   Properties of each cluster: `map(index)` gives those of the cell at `index` in
    *   `cells`, as a new object, and `reduce(acc, props)` adds `props` into `acc`.
+   *   `minPoints` (default 2): views show clusters of fewer cells as their cells.
    */
   constructor(cells, options) {
-    const points = ClusterIndex.#points;
-    ClusterIndex.#points = null;
+    const points = ClusterIndex.#input;
+    ClusterIndex.#input = null;
     const agg = aggregation(options);
+    const minPoints = minPointsOption(options);
     let n;
     let keys;
     let vectors = null;
@@ -802,11 +845,14 @@ export class ClusterIndex {
     }
     // Positions in the input: features without a geometry are not indexed.
     const ids = points?.ids;
+    if (points?.multi) [this.#points, this.#coords] = [order.slice(), points.coords];
     if (ids) for (let m = 0; m < n; m++) order[m] = ids[order[m]];
+    this.#features = points?.features ?? null;
     this.#keys = sorted;
     this.#order = order;
     this.#sums = sums;
     if (agg) this.#aggregator = new Aggregator(n, (m) => agg.map(order[m]), agg.reduce);
+    this.#minPoints = minPoints;
     /** Finest resolution that can be clustered. */
     this.resolution = finest;
   }
@@ -827,8 +873,9 @@ export class ClusterIndex {
 
   /**
    * Indexes GeoJSON points: a FeatureCollection, or an array of features.
-   * Features without a geometry are left out; other geometries than Point
-   * are an error. Like supercluster, `options.map(properties, index)` gives
+   * Features without a geometry are left out; a MultiPoint is one point per
+   * coordinate, each with the feature's properties; other geometries are an
+   * error. Like supercluster, `options.map(properties, index)` gives
    * the properties of a feature (by default, a copy of them) and
    * `options.reduce(acc, props)` adds `props` into `acc`.
    */
@@ -838,29 +885,45 @@ export class ClusterIndex {
       throw new TypeError('points must be a GeoJSON FeatureCollection, or an array of features');
     }
     const res = resolutionOption(options);
-    const coords = new Float64Array(2 * features.length);
-    const ids = new Uint32Array(features.length);
-    let n = 0;
+    let total = 0;
     for (let i = 0; i < features.length; i++) {
       const geometry = features[i]?.geometry;
       if (geometry == null) continue;
-      if (geometry.type !== 'Point') throw new TypeError(`feature ${i} is not a Point`);
-      const xy = geometry.coordinates;
+      if (geometry.type === 'Point') total++;
+      else if (geometry.type !== 'MultiPoint') throw new TypeError(`feature ${i} is not a Point or a MultiPoint`);
+      else if (typeof geometry.coordinates?.length !== 'number') throw new TypeError(`feature ${i} has no coordinates`);
+      else total += geometry.coordinates.length;
+    }
+    const coords = new Float64Array(2 * total);
+    const ids = new Uint32Array(total);
+    let n = 0;
+    let multi = false;
+    const add = (xy, i) => {
       [coords[2 * n], coords[2 * n + 1]] = [xy?.[1], xy?.[0]];
       ids[n++] = i;
+    };
+    for (let i = 0; i < features.length; i++) {
+      const geometry = features[i]?.geometry;
+      if (geometry == null) continue;
+      if (geometry.type === 'Point') add(geometry.coordinates, i);
+      else {
+        multi = true;
+        for (let k = 0; k < geometry.coordinates.length; k++) add(geometry.coordinates[k], i);
+      }
     }
     const map = options?.map ?? ((properties) => ({ ...properties }));
     const props = typeof map === 'function' ? (i) => map(features[i].properties, i) : map;
-    const agg = options?.reduce === undefined && options?.map === undefined ? undefined : { map: props, reduce: options.reduce };
-    return ClusterIndex.#fromPoints({ coords: coords.subarray(0, 2 * n), res, ids: ids.subarray(0, n) }, agg);
+    const agg = { minPoints: options?.minPoints };
+    if (options?.reduce !== undefined || options?.map !== undefined) Object.assign(agg, { map: props, reduce: options.reduce });
+    return ClusterIndex.#fromPoints({ coords, res, ids, features, multi }, agg);
   }
 
   static #fromPoints(points, options) {
-    ClusterIndex.#points = points;
+    ClusterIndex.#input = points;
     try {
       return new ClusterIndex(undefined, options);
     } finally {
-      ClusterIndex.#points = null;
+      ClusterIndex.#input = null;
     }
   }
 
@@ -869,6 +932,12 @@ export class ClusterIndex {
    * a cluster, or of `memberCells`. It must be at most as fine as the index.
    */
   members(cell) {
+    const [a, b] = this.#range(cell);
+    return this.#order.slice(a, b);
+  }
+
+  /** Sorted positions of the inputs inside `cell`, as [start, end]. */
+  #range(cell) {
     let key = 0;
     let res = 0;
     readCell(cell, (hi, lo, r) => {
@@ -880,7 +949,7 @@ export class ClusterIndex {
     const prefix = Math.floor(key / s);
     const a = lowerBound(this.#keys, 0, this.length, prefix * s);
     const b = lowerBound(this.#keys, a, this.length, (prefix + 1) * s);
-    return this.#order.slice(a, b);
+    return [a, b];
   }
 
   /** Number of cells. */
@@ -899,31 +968,174 @@ export class ClusterIndex {
     candidates.add(prefix, res, b - a, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b);
   }
 
-  /** What a view returns, with the properties of each cluster if there are any. */
-  #output(merged) {
+  /**
+   * What a view returns, with the properties of each cluster if there are
+   * any. Clusters of 2 to `minPoints - 1` become their points or cells
+   * inside the view.
+   */
+  #output(merged, region) {
+    const minPoints = this.#minPoints;
+    if (merged.count.some((n) => n > 1 && n < minPoints)) this.#expand(merged, region);
     const out = merged.output();
-    const agg = this.#aggregator;
-    if (!agg) return out;
-    const { c, members, offsets } = merged;
-    out.properties = new Array(merged.seeds.length);
+    const { c, members, offsets, points } = merged;
     const { start, end } = c;
     const byStart = (x, y) => start[x] - start[y];
-    for (let m = 0; m < out.properties.length; m++) {
-      // The member cells' ranges, in order: neighbors are often next to
-      // each other, and are reduced as one range.
+    /** Sorted inputs of cluster `m`, as ranges [a, b, a, b, ...] in order. */
+    const ranges = (m) => {
+      if (points[m] >= 0) return [points[m], points[m] + 1];
+      // Neighbors are often next to each other: one range.
       const cells = members.slice(offsets[m], offsets[m + 1]);
       if (cells.length > 1) cells.sort(byStart);
-      let acc = null;
+      const out = [];
       for (let t = 0; t < cells.length; ) {
         const a = start[cells[t]];
         let b = end[cells[t]];
         for (t++; t < cells.length && start[cells[t]] === b; t++) b = end[cells[t]];
-        if (acc === null) acc = agg.range(a, b);
-        else agg.into(acc, a, b);
+        out.push(a, b);
       }
+      return out;
+    };
+    this.#results.set(out, ranges);
+    const agg = this.#aggregator;
+    if (!agg) return out;
+    out.properties = new Array(merged.seeds.length);
+    for (let m = 0; m < out.properties.length; m++) {
+      const r = ranges(m);
+      const acc = agg.range(r[0], r[1]);
+      for (let t = 2; t < r.length; t += 2) agg.into(acc, r[t], r[t + 1]);
       out.properties[m] = acc;
     }
     return out;
+  }
+
+  /**
+   * Sorted inputs of cluster `i` of `clusters`, as ranges. For a result that
+   * this index did not return, such as a copy, those of its `memberCells`,
+   * or of its cell.
+   */
+  #ranges(clusters, i) {
+    if (typeof clusters !== 'object' || clusters === null || !ArrayBuffer.isView(clusters.counts)) {
+      throw new TypeError('clusters must be the result of a clustering method');
+    }
+    if (!Number.isInteger(i) || i < 0 || i >= clusters.counts.length) {
+      throw new RangeError(`cluster ${i} is not in clusters, which has ${clusters.counts.length}`);
+    }
+    const ranges = this.#results.get(clusters);
+    if (ranges) return ranges(i);
+    const { memberCells: cells, memberOffsets: offsets } = clusters;
+    const list = cells && offsets ? cells.subarray(offsets[i], offsets[i + 1]) : [clusters.cells[i]];
+    const found = [];
+    for (const cell of list) {
+      const [a, b] = this.#range(cell);
+      if (a < b) found.push([a, b]);
+    }
+    return found.sort((x, y) => x[0] - y[0]).flat();
+  }
+
+  /**
+   * Positions, in the input, of the points or cells of cluster `i` of
+   * `clusters`, a result of this index: `limit` of them (default 10;
+   * Infinity for all), after skipping `offset`. They come in cell order.
+   */
+  leaves(clusters, i, limit = 10, offset = 0) {
+    if (!(limit >= 0)) throw new RangeError('limit must be a number >= 0');
+    if (!Number.isInteger(offset) || offset < 0) throw new RangeError('offset must be an integer >= 0');
+    const ranges = this.#ranges(clusters, i);
+    const out = [];
+    for (let t = 0; t < ranges.length && out.length < limit; t += 2) {
+      const [a, b] = [ranges[t], ranges[t + 1]];
+      const skip = Math.min(offset, b - a);
+      offset -= skip;
+      for (let p = a + skip; p < b && out.length < limit; p++) out.push(this.#order[p]);
+    }
+    return Uint32Array.from(out);
+  }
+
+  /**
+   * `clusters` as GeoJSON point features, like supercluster's getClusters.
+   * A cluster has the properties `cluster: true`, `cluster_id` (its position
+   * in `clusters`, for `leaves`), `point_count` and
+   * `point_count_abbreviated`, with its own properties, if any. A single
+   * point is its feature, from `fromGeoJSON`; otherwise, a feature whose
+   * `id` is its position in the input and whose properties are its own.
+   */
+  features(clusters) {
+    const n = clusters?.counts?.length;
+    if (n === undefined) throw new TypeError('clusters must be the result of a clustering method');
+    const { counts, centers, properties } = clusters;
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const count = counts[i];
+      const point = { type: 'Point', coordinates: [centers[2 * i + 1], centers[2 * i]] };
+      if (count > 1) {
+        out[i] = {
+          type: 'Feature',
+          id: i,
+          properties: { ...properties?.[i], cluster: true, cluster_id: i, point_count: count, point_count_abbreviated: abbreviated(count) },
+          geometry: point,
+        };
+        continue;
+      }
+      const p = this.#ranges(clusters, i)[0];
+      if (!this.#features) {
+        out[i] = { type: 'Feature', id: this.#order[p], properties: properties?.[i] ?? {}, geometry: point };
+        continue;
+      }
+      const feature = this.#features[this.#order[p]];
+      if (feature.geometry.type === 'Point') {
+        out[i] = feature;
+        continue;
+      }
+      // A point of a MultiPoint: its own coordinates.
+      const q = this.#points[p];
+      out[i] = { type: 'Feature', properties: feature.properties, geometry: { type: 'Point', coordinates: [this.#coords[2 * q + 1], this.#coords[2 * q]] } };
+      if (feature.id !== undefined) out[i] = { type: 'Feature', id: feature.id, ...out[i] };
+    }
+    return out;
+  }
+
+  /**
+   * Replaces the clusters of 2 to `minPoints - 1` in `merged` with their
+   * points or cells inside `region`, in cell order, each one a candidate of
+   * its own: its cell at the index's resolution.
+   */
+  #expand(merged, region) {
+    const { c } = merged;
+    const res = this.resolution;
+    const s = span(res);
+    const old = { seeds: merged.seeds, count: merged.count, x: merged.x, y: merged.y, z: merged.z, members: merged.members, offsets: merged.offsets };
+    Object.assign(merged, { seeds: [], count: [], x: [], y: [], z: [], members: [], offsets: [0], points: [] });
+    for (let m = 0; m < old.seeds.length; m++) {
+      const n = old.count[m];
+      if (n === 1 || n >= this.#minPoints) {
+        merged.seeds.push(old.seeds[m]);
+        merged.count.push(n);
+        merged.x.push(old.x[m]);
+        merged.y.push(old.y[m]);
+        merged.z.push(old.z[m]);
+        for (let k = old.offsets[m]; k < old.offsets[m + 1]; k++) merged.members.push(old.members[k]);
+        merged.offsets.push(merged.members.length);
+        merged.points.push(-1);
+        continue;
+      }
+      const cells = old.members.slice(old.offsets[m], old.offsets[m + 1]).sort((a, b) => c.start[a] - c.start[b]);
+      for (const i of cells) {
+        for (let p = c.start[i]; p < c.end[i]; p++) {
+          const [x, y, z] = [this.#sum(p, p + 1, 0), this.#sum(p, p + 1, 1), this.#sum(p, p + 1, 2)];
+          if (!region.inside(x, y, z)) continue;
+          const seed = c.count.length;
+          c.add(Math.floor(this.#keys[p] / s), res, 1, x, y, z, p, p + 1);
+          merged.seeds.push(seed);
+          merged.count.push(1);
+          merged.x.push(x);
+          merged.y.push(y);
+          merged.z.push(z);
+          merged.members.push(seed);
+          merged.offsets.push(merged.members.length);
+          merged.points.push(p);
+        }
+      }
+    }
   }
 
   /** Calls `fn(prefix, start, end)` for each `res` cell of the cells from `a` to `b`. */
@@ -979,6 +1191,7 @@ export class ClusterIndex {
     }
     const agg = this.#aggregator;
     if (agg) out.properties = c.start.map((a, m) => agg.range(a, c.end[m]));
+    this.#results.set(out, (m) => [c.start[m], c.end[m]]);
     return out;
   }
 
@@ -1009,7 +1222,7 @@ export class ClusterIndex {
         this.#split(a, b, res, (prefix, start, end) => this.#add(c, prefix, res, start, end));
       });
     }
-    return this.#output(view.merge(c));
+    return this.#output(view.merge(c, this.#minPoints), view);
   }
 
   /**
@@ -1053,6 +1266,6 @@ export class ClusterIndex {
     for (let r = 0; r < ranges.length; r += 2) {
       this.#split(ranges[r], ranges[r + 1], res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
     }
-    return this.#output(cap.merge(c));
+    return this.#output(cap.merge(c, this.#minPoints), cap);
   }
 }

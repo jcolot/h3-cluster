@@ -1,7 +1,7 @@
 # h3-cluster
 
 Cluster points or [H3](https://h3geo.org) cells for map markers, on flat maps and on globes, in plain JavaScript: no H3
-library, no WebAssembly, no dependencies, 12 KB gzipped.
+library, no WebAssembly, no dependencies, 13 KB gzipped.
 
 ```js
 import { ClusterIndex } from 'h3-cluster';
@@ -47,27 +47,30 @@ An ES module, with TypeScript types, for browsers and Node 18 or later.
 ```js
 import { ClusterIndex } from 'h3-cluster';
 
-const index = ClusterIndex.fromLatLngs(coords);
+const index = ClusterIndex.fromGeoJSON(points, { minPoints: 3 });
+let clusters;
 
 function update() {
   const { lat, lng } = map.getCenter();
   const zoom = map.getZoom();
   const { clientWidth: width, clientHeight: height } = map.getContainer();
   const bounds = map.getBounds();
-  const clusters = map.getProjection()?.type === 'globe'
+  clusters = map.getProjection()?.type === 'globe'
     ? index.clusterGlobeView({ lat, lng, zoom, width, height, renderer: 'maplibre' })
     : index.clusterView([bounds.getSouth(), bounds.getWest(), bounds.getNorth(), bounds.getEast()], zoom + 1);
-  map.getSource('clusters').setData({
-    type: 'FeatureCollection',
-    features: Array.from(clusters.counts, (count, i) => ({
-      type: 'Feature',
-      properties: { count, cell: clusters.cells[i].toString(16) },
-      geometry: { type: 'Point', coordinates: [clusters.centers[2 * i + 1], clusters.centers[2 * i]] },
-    })),
-  });
+  // Like supercluster's getClusters: clusters with point_count, and the points' own features.
+  map.getSource('clusters').setData({ type: 'FeatureCollection', features: index.features(clusters) });
 }
 map.on('moveend', update);
+
+map.on('click', 'clusters', (e) => {
+  const { cluster_id } = e.features[0].properties;
+  const first = index.leaves(clusters, cluster_id, 20); // the first 20 points
+  showList(Array.from(first, (i) => points.features[i]));
+});
 ```
+
+`cluster_id` is the cluster's position in the result: keep the latest result to look its points up.
 
 `clusterView` takes a zoom for 256-pixel tiles, like Leaflet and Google Maps: add 1 to the zoom of MapLibre and Mapbox,
 whose tiles are 512 pixels.
@@ -96,24 +99,30 @@ can be a block, must not be changed.
 
 ## API
 
-### `ClusterIndex.fromLatLngs(coords, { res, map, reduce })`
+### `ClusterIndex.fromLatLngs(coords, { res, minPoints, map, reduce })`
 
 Sorts points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by their H3 cell at `res` (default 15): clusters can
 be at most that fine (`index.resolution`). Cluster centers are the mean of the points. `map(index)` gives the
 properties of the point at `index`, as a new object.
 
-### `ClusterIndex.fromGeoJSON(points, { res, map, reduce })`
+### `ClusterIndex.fromGeoJSON(points, { res, minPoints, map, reduce })`
 
-The same, for GeoJSON points: a FeatureCollection or an array of features, with coordinates `[lng, lat]`. Features
-without a geometry are left out; other geometries than Point are an error. `map(properties, index)` gives the
+The same, for GeoJSON points: a FeatureCollection or an array of features, with coordinates `[lng, lat]`. A MultiPoint
+is one point per coordinate, each with the feature's properties and position. Features without a geometry are left
+out; geometries other than Point and MultiPoint are an error. `map(properties, index)` gives the
 properties of a feature; without it, `reduce` gets a copy of each feature's properties. Positions, as in `members`, are
 those of the features.
 
-### `new ClusterIndex(cells, { map, reduce })`
+### `new ClusterIndex(cells, { minPoints, map, reduce })`
 
 Sorts `cells`: a `BigUint64Array`, or an array of hex strings or bigints. They can have any resolution; clusters can be
 at most as fine as the coarsest of them (`index.resolution`). Cluster centers are the mean of the cells' centers.
 `map(index)` gives the properties of the cell at `index`, as a new object.
+
+`minPoints` (default 2) is the smallest cluster that views show, like in supercluster. A cluster of fewer points or
+cells is shown as those of them inside the view, each with a count of 1, at its own position, in place of the cluster.
+Its cell is the point's cell at `index.resolution`, which other points of the cluster can share. `cluster(res)` does not
+use it.
 
 `index.length` is the number of points or cells. Every clustering method returns typed arrays, one entry per cluster:
 
@@ -155,6 +164,21 @@ clusters within `mergeRadius` of each other along the sphere.
 ### `index.cluster(res)`
 
 Groups the points or cells by their H3 cell at resolution `res`, in ascending cell order.
+
+### `index.leaves(clusters, i, limit = 10, offset = 0)`
+
+Positions, in the input, of the points or cells of cluster `i` of `clusters`, a result of this index, like
+supercluster's `getLeaves`: `limit` of them (`Infinity` for all), after skipping `offset`, in cell order. For a copy of
+a result, such as one sent from a worker, it uses the result's `memberCells`: a point shown alone because of
+`minPoints` then gives all those of its cell.
+
+### `index.features(clusters)`
+
+`clusters` as an array of GeoJSON point features, like supercluster's `getClusters`. Clusters of 2 or more have their
+properties and `cluster: true`, `cluster_id` (also their `id`: their position in `clusters`), `point_count` and
+`point_count_abbreviated`. A single point is its feature from `fromGeoJSON`, or for a point of a MultiPoint, a Point
+feature with its coordinates and the feature's `id` and properties. From coordinates or cells, a single point's `id` is
+its position in the input, and its properties are its own (`{}` without `map` and `reduce`).
 
 ### `index.members(cell)`
 

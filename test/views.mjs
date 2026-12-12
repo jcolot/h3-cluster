@@ -60,8 +60,11 @@ function group(cells, vectors, parentOf) {
   return [...clusters.values()];
 }
 
-/** Greedy merge, largest first: `near(a, b)` says if b merges into a. */
-function merge(nodes, near, inside) {
+/**
+ * Greedy merge, largest first: `near(a, b)` says if b merges into a. Clusters
+ * of 2 to `minPoints - 1` become their points inside the view, in cell order.
+ */
+function merge(nodes, near, inside, { cells, vectors, minPoints = 2 }) {
   nodes.sort((a, b) => b.count - a.count || (BigInt(`0x${a.cell}`) < BigInt(`0x${b.cell}`) ? -1 : 1));
   const used = new Set();
   const out = [];
@@ -77,7 +80,13 @@ function merge(nodes, near, inside) {
       g.members.push(o.cell);
       g.ids.push(...o.ids);
     }
-    if (inside(g.sum)) out.push(g);
+    if (g.count > 1 && g.count < minPoints) {
+      // Cells of one resolution: their hex strings sort like their numbers.
+      const ids = g.ids.sort((a, b) => (cells[a] === cells[b] ? a - b : cells[a] < cells[b] ? -1 : 1));
+      for (const i of ids) {
+        if (inside(vectors[i])) out.push({ cell: cells[i], count: 1, sum: vectors[i], members: [cells[i]], ids: [i], point: true });
+      }
+    } else if (inside(g.sum)) out.push(g);
   }
   return out;
 }
@@ -91,7 +100,7 @@ const project = (lat, lng) => {
 };
 const center = ([x, y, z]) => [(Math.atan2(z, Math.hypot(x, y)) * 180) / Math.PI, (Math.atan2(y, x) * 180) / Math.PI];
 
-function referenceView(cells, vectors, lats, fine, [south, west, north, east], zoom, radius) {
+function referenceView(cells, vectors, lats, fine, [south, west, north, east], zoom, radius, minPoints) {
   const r = radius / (256 * 2 ** zoom);
   const resolution = (cosLat) => {
     const max = EDGE * r * 2 * Math.PI * EARTH_RADIUS_KM * Math.max(cosLat, Math.cos(toRad(MAX_LAT)));
@@ -123,7 +132,7 @@ function referenceView(cells, vectors, lats, fine, [south, west, north, east], z
     if (around) dx = Math.min(dx, 1 - dx);
     return Math.hypot(dx, s.at[1] - o.at[1]) <= r;
   };
-  return merge(nodes, near, (sum) => inside(project(...center(sum)), 0));
+  return merge(nodes, near, (sum) => inside(project(...center(sum)), 0), { cells, vectors, minPoints });
 }
 
 // ------------------------------------------------------------ globe views
@@ -132,7 +141,7 @@ function referenceView(cells, vectors, lats, fine, [south, west, north, east], z
 const chord2 = (angle) => (2 * Math.sin(angle / 2)) ** 2;
 const dist2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
 
-function referenceGlobe(cells, vectors, fine, lat, lng, view, radius) {
+function referenceGlobe(cells, vectors, fine, lat, lng, view, radius, minPoints) {
   const [v, r] = [toRad(view), toRad(radius)];
   const padded = Math.min(v + 4 * r, Math.PI);
   const at = toVec(lat, lng);
@@ -144,7 +153,7 @@ function referenceGlobe(cells, vectors, fine, lat, lng, view, radius) {
   return merge(nodes, (s, o) => dist2(s.at, o.at) <= chord2(r), (sum) => {
     const c = normalize(sum);
     return c !== null && dist2(c, at) <= chord2(v);
-  });
+  }, { cells, vectors, minPoints });
 }
 
 // The renderers' globe sizes, as their sources compute them, and the visible
@@ -204,9 +213,24 @@ function same(got, ref, label, index) {
     assert.deepEqual(props.ids.slice().sort((a, b) => a - b), c.ids.slice().sort((a, b) => a - b), `${label}: properties of ${c.cell}`);
     assert.equal(props.n, c.count, `${label}: properties of ${c.cell}`);
     assert.equal(props.max, Math.max(...c.ids.map(weight)), `${label}: properties of ${c.cell}`);
+    const leaves = index.leaves(got, i, Infinity);
+    assert.equal(leaves.length, c.count, `${label}: leaves of ${c.cell}`);
+    if (i < 50) {
+      assert.deepEqual(Array.from(leaves).sort((a, b) => a - b), c.ids.slice().sort((a, b) => a - b), `${label}: leaves of ${c.cell}`);
+      // Pages of 7: the same leaves, in the same order.
+      const pages = [];
+      for (let offset = 0; offset < c.count + 7; offset += 7) pages.push(...index.leaves(got, i, 7, offset));
+      assert.deepEqual(pages, Array.from(leaves), `${label}: pages of leaves of ${c.cell}`);
+      if (!c.point) {
+        const copy = structuredClone({ counts: got.counts, cells: got.cells, memberCells: got.memberCells, memberOffsets: got.memberOffsets });
+        assert.deepEqual(index.leaves(copy, i, Infinity), leaves, `${label}: leaves of ${c.cell}, from a copy`);
+      }
+    }
     if (i < 20) {
+      // A point shown alone may share its cell with others of its cluster.
       const inside = members.reduce((n, cell) => n + index.members(cell).length, 0);
-      assert.equal(inside, c.count, `${label}: members of the member cells of ${c.cell}`);
+      if (c.point) assert.ok(inside >= 1, `${label}: members of the cell of point ${c.ids[0]}`);
+      else assert.equal(inside, c.count, `${label}: members of the member cells of ${c.cell}`);
     }
   });
 }
@@ -247,7 +271,7 @@ const properties = {
   },
 };
 
-const stats = { views: 0, shown: 0, merges: 0, globes: 0, globeShown: 0, globeMerges: 0, globeViews: 0 };
+const stats = { views: 0, shown: 0, merges: 0, globes: 0, globeShown: 0, globeMerges: 0, globeViews: 0, minViews: 0, alone: 0 };
 for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'points'], [6, 'points']]) {
   const cells = Array.from({ length: N }, (_, i) => h3.latLngToCell(coords[2 * i], coords[2 * i + 1], fine));
   let lats;
@@ -283,6 +307,37 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     stats.globeShown += want.length;
     stats.globeMerges += want.reduce((n, c) => n + c.members.length - 1, 0);
   }
+  // minPoints: clusters of 2 to minPoints - 1 are shown as their points.
+  const withMinPoints = (minPoints) => kind === 'cells'
+    ? new ClusterIndex(cells, { ...properties, minPoints })
+    : ClusterIndex.fromLatLngs(coords, { res: fine, ...properties, minPoints });
+  {
+    // 1 and 2 change nothing.
+    const one = withMinPoints(1);
+    for (const [bounds, zoom] of views.filter((_, v) => v % 4 === 0)) {
+      const [got, plain] = [one.clusterView(bounds, zoom, 40), index.clusterView(bounds, zoom, 40)];
+      for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets', 'properties']) {
+        assert.deepEqual(Array.from(got[key]), Array.from(plain[key]), `${kind} res ${fine}, minPoints 1, view ${bounds} z${zoom}: ${key}`);
+      }
+    }
+  }
+  for (const minPoints of [4, 30]) {
+    const small = withMinPoints(minPoints);
+    for (const [bounds, zoom] of views.filter((_, v) => v % (minPoints < 10 ? 2 : 4) === 0)) {
+      const label = `${kind} res ${fine}, minPoints ${minPoints}, view ${bounds} z${zoom}`;
+      const want = referenceView(cells, vectors, lats, fine, bounds, zoom, 40, minPoints);
+      same(small.clusterView(bounds, zoom, 40), want, label, small);
+      stats.minViews++;
+      stats.alone += want.filter((c) => c.point).length;
+    }
+    for (const [lat, lng, view, radius] of globes.filter((_, g) => g % 3 === 0)) {
+      const label = `${kind} res ${fine}, minPoints ${minPoints}, globe ${lat},${lng} view ${view} radius ${radius}`;
+      const want = referenceGlobe(cells, vectors, fine, lat, lng, view, radius, minPoints);
+      same(small.clusterGlobe(lat, lng, view, radius), want, label, small);
+      stats.minViews++;
+      stats.alone += want.filter((c) => c.point).length;
+    }
+  }
   for (const [lat, lng] of [...spots, [65, 20], [0, -179.9]]) {
     for (const zoom of [-2, 0, 1.5, 3, 4, 5, 7, 10, 14, 20]) {
       for (const view of [
@@ -305,7 +360,7 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
     }
   }
 }
-assert.ok(stats.merges > 0 && stats.globeMerges > 0);
+assert.ok(stats.merges > 0 && stats.globeMerges > 0 && stats.alone > 0);
 
 // Errors and edge cases.
 const index = new ClusterIndex([h3.latLngToCell(0, 0, 9)]);
@@ -334,6 +389,21 @@ throws(() => index.clusterGlobeView({ ...at, renderer: 'cesium' }), /view.render
 throws(() => index.clusterGlobeView({ ...at, renderer: 'toString' }), /view.renderer/);
 assert.equal('properties' in index.clusterView([-90, -180, 90, 180], 0), false);
 assert.equal('properties' in index.clusterGlobe(0, 0, 180, 10), false);
+throws(() => new ClusterIndex([], { minPoints: 0 }), /minPoints/);
+throws(() => ClusterIndex.fromLatLngs([], { minPoints: 2.5 }), /minPoints/);
+throws(() => ClusterIndex.fromGeoJSON([], { minPoints: '3' }), /minPoints/);
+{
+  const flat = index.clusterView([-90, -180, 90, 180], 0);
+  throws(() => index.leaves(flat, 1), /cluster 1 is not in clusters/);
+  throws(() => index.leaves(flat, -1), /cluster -1/);
+  throws(() => index.leaves(flat, 0, -1), /limit/);
+  throws(() => index.leaves(flat, 0, 10, 0.5), /offset/);
+  throws(() => index.leaves(null, 0), /clusters must be/);
+  assert.deepEqual(Array.from(index.leaves(flat, 0)), [0]);
+  assert.deepEqual(Array.from(index.leaves(flat, 0, 0)), []);
+  assert.deepEqual(Array.from(index.leaves(flat, 0, 10, 5)), []);
+  assert.deepEqual(Array.from(index.leaves(index.cluster(3), 0)), [0]);
+}
 const empty = new ClusterIndex([], properties);
 assert.deepEqual(empty.clusterGlobe(0, 0, 180, 10).properties, []);
 assert.deepEqual(Array.from(empty.clusterView([-90, -180, 90, 180], 0).memberOffsets), [0]);
@@ -341,4 +411,5 @@ assert.deepEqual(Array.from(empty.clusterGlobe(0, 0, 180, 10).memberOffsets), [0
 
 console.log(`clusterView matches brute force (${stats.views} views, ${stats.shown} clusters, ${stats.merges} merges).`);
 console.log(`clusterGlobe matches brute force (${stats.globes} views, ${stats.globeShown} clusters, ${stats.globeMerges} merges).`);
+console.log(`minPoints matches brute force (${stats.minViews} views, ${stats.alone} points shown alone).`);
 console.log(`clusterGlobeView matches the renderers' globe sizes (${stats.globeViews} views).`);

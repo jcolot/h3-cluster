@@ -60,6 +60,26 @@ copied.cluster(0).properties[0].name satisfies string;
 ClusterIndex.fromGeoJSON(airports).cluster(0).properties;
 // @ts-expect-error: map needs reduce
 ClusterIndex.fromGeoJSON(airports, { map: (p) => p });
+// minPoints and MultiPoints.
+const few = new ClusterIndex(cells, { minPoints: 5 });
+// @ts-expect-error: no properties without reduce
+few.cluster(0).properties;
+new ClusterIndex(cells, { minPoints: 5, map: (i) => ({ i }), reduce: () => {} }).cluster(0).properties[0].i satisfies number;
+ClusterIndex.fromLatLngs([48.85, 2.35], { res: 12, minPoints: 3 });
+const stops = [{ geometry: { type: 'MultiPoint' as const, coordinates: [[2.35, 48.85], [2.36, 48.86]] }, properties: { line: 4 } }];
+ClusterIndex.fromGeoJSON(stops, { minPoints: 3, reduce: (acc, p) => void (acc.line += p.line) }).clusterView([45, -10, 50, 10], 6).properties[0].line satisfies number;
+// @ts-expect-error: not a point geometry
+ClusterIndex.fromGeoJSON([{ geometry: { type: 'LineString', coordinates: [[0, 0]] }, properties: {} }]);
+// Leaves and GeoJSON output.
+const view = weighted.clusterView([45, -10, 50, 10], 6);
+weighted.leaves(view, 0, Infinity, 0) satisfies Uint32Array;
+for (const f of weighted.features(view)) {
+  if (f.properties.cluster) f.properties.point_count_abbreviated satisfies number | string;
+}
+const first = weighted.features(view)[0];
+if ('cluster_id' in first.properties) first.properties.sum satisfies number;
+// @ts-expect-error: a result, not a cell
+weighted.leaves(cell, 0);
 void sum;
 void n;
 void ids;

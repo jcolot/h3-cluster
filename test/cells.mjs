@@ -270,7 +270,99 @@ assert.equal('properties' in new ClusterIndex(['85283473fffffff']).cluster(0), f
   const point = (coordinates) => ({ type: 'Feature', geometry: { type: 'Point', coordinates }, properties: null });
   assert.deepEqual(ClusterIndex.fromGeoJSON([point([1, 2])], { reduce: () => {} }).cluster(0).properties, [{}]);
   throws(() => ClusterIndex.fromGeoJSON(null), /FeatureCollection/);
-  throws(() => ClusterIndex.fromGeoJSON([point([0, 0]), { geometry: { type: 'LineString', coordinates: [] } }]), /feature 1 is not a Point/);
+  throws(() => ClusterIndex.fromGeoJSON([point([0, 0]), { geometry: { type: 'LineString', coordinates: [] } }]), /feature 1 is not a Point or a MultiPoint/);
+  throws(() => ClusterIndex.fromGeoJSON([{ geometry: { type: 'MultiPoint' } }]), /feature 0 has no coordinates/);
+  throws(() => ClusterIndex.fromGeoJSON([{ geometry: { type: 'MultiPoint', coordinates: [[0, 0], [1]] } }]), /feature 0 has no finite coordinates/);
+
+  // minPoints, like with coordinates.
+  for (const [bounds, zoom] of [[[-90, -180, 90, 180], 2], [[30, -130, 45, -110], 6]]) {
+    const got = ClusterIndex.fromGeoJSON(features, { res: 9, minPoints: 5, reduce: (acc, p) => (acc.w += p.w) }).clusterView(bounds, zoom);
+    const want = ClusterIndex.fromLatLngs(coords, { res: 9, minPoints: 5 }).clusterView(bounds, zoom);
+    for (const key of ['cells', 'counts', 'centers', 'memberCells', 'memberOffsets']) {
+      assert.deepEqual(Array.from(got[key]), Array.from(want[key]), `GeoJSON minPoints, view ${bounds} z${zoom}: ${key}`);
+    }
+    assert.ok(Array.from(want.counts).some((n, i) => n === 1 && want.memberCells[want.memberOffsets[i]] >> 52n === 9n + 0x80n));
+  }
+
+  // GeoJSON output: clusters like supercluster's, single points as their features.
+  const kinds = new Set();
+  for (const [bounds, zoom] of [[[-90, -180, 90, 180], 1], [[30, -130, 45, -110], 6], [[37.7, -122.5, 37.8, -122.4], 15]]) {
+    const index9 = ClusterIndex.fromGeoJSON(features, { res: 9, minPoints: 3, reduce: (acc, p) => (acc.w += p.w) });
+    const got = index9.clusterView(bounds, zoom);
+    const out = index9.features(got);
+    assert.equal(out.length, got.counts.length);
+    for (const f of out) kinds.add(f.properties.cluster === true);
+    out.forEach((f, i) => {
+      assert.equal(f.type, 'Feature');
+      assert.equal(f.geometry.type, 'Point');
+      if (got.counts[i] === 1) {
+        assert.equal(f, features[index9.leaves(got, i)[0]], 'a single point is its feature');
+        return;
+      }
+      assert.deepEqual(f.geometry.coordinates, [got.centers[2 * i + 1], got.centers[2 * i]]);
+      assert.deepEqual(f.properties, { w: got.properties[i].w, cluster: true, cluster_id: i, point_count: got.counts[i], point_count_abbreviated: f.properties.point_count_abbreviated });
+      assert.equal(f.id, i);
+    });
+  }
+  assert.equal(kinds.size, 2, 'GeoJSON output has clusters and single points');
+  {
+    const many = (n) => ClusterIndex.fromLatLngs(new Float64Array(2 * n).fill(1), { res: 5 });
+    const abbreviated = (n) => many(n).features(many(n).cluster(0))[0].properties.point_count_abbreviated;
+    assert.deepEqual([2, 999, 1000, 1549, 9999, 10000, 12500].map(abbreviated), [2, 999, '1k', '1.5k', '10k', '10k', '13k']);
+    // Coordinates or cells: a single point's id is its position, its properties its own.
+    const points = ClusterIndex.fromLatLngs([10, 20, -30, 40], { map: (i) => ({ i }), reduce: () => {} });
+    const out = points.features(points.clusterGlobe(0, 0, 180, 1)).sort((a, b) => a.id - b.id);
+    assert.deepEqual(out.map((f) => [f.type, f.id, f.properties]), [['Feature', 0, { i: 0 }], ['Feature', 1, { i: 1 }]]);
+    out.forEach((f, k) => {
+      const [lng, lat] = f.geometry.coordinates;
+      assert.ok(Math.abs(lat - [10, -30][k]) < 1e-12 && Math.abs(lng - [20, 40][k]) < 1e-12);
+    });
+    assert.deepEqual(new ClusterIndex(['85283473fffffff']).features(new ClusterIndex(['85283473fffffff']).cluster(5))[0].properties, {});
+    throws(() => points.features({}), /clusters must be/);
+  }
+
+  // MultiPoints: a point per coordinate, with the feature's position and properties.
+  const multi = [];
+  const flat = [];
+  const owner = [];
+  for (let n = 0; n < N; ) {
+    const size = n % 7; // 0 to 6 coordinates, or a Point
+    const xy = [];
+    for (let k = 0; k < Math.max(size, 1) && n < N; k++, n++) xy.push([coords[2 * n + 1], coords[2 * n]]);
+    const f = multi.length;
+    multi.push({ type: 'Feature', geometry: size ? { type: 'MultiPoint', coordinates: xy } : { type: 'Point', coordinates: xy[0] }, properties: { w: f } });
+    for (const [lng, lat] of xy) flat.push(lat, lng), owner.push(f);
+  }
+  multi.push({ type: 'Feature', geometry: { type: 'MultiPoint', coordinates: [] }, properties: { w: -1 } });
+  const byFeature = ClusterIndex.fromGeoJSON(multi, { res: 9, reduce: (acc, p) => (acc.w += p.w) });
+  {
+    // A single point of a MultiPoint: its own coordinates, the feature's id and properties.
+    const tagged = multi.map((f, i) => ({ ...f, id: `f${i}` }));
+    const index = ClusterIndex.fromGeoJSON(tagged, { res: 15, minPoints: 1000 });
+    const view = index.clusterView([-90, -180, 90, 180], 3);
+    let alone = 0;
+    index.features(view).forEach((f, i) => {
+      if (view.counts[i] > 1) return;
+      const owner = tagged[index.leaves(view, i)[0]];
+      if (owner.geometry.type === 'Point') return assert.equal(f, owner);
+      alone++;
+      assert.equal(f.id, owner.id);
+      assert.equal(f.properties, owner.properties);
+      assert.ok(owner.geometry.coordinates.some(([lng, lat]) => lng === f.geometry.coordinates[0] && lat === f.geometry.coordinates[1]));
+    });
+    assert.ok(alone > 100);
+  }
+  const byPoint = ClusterIndex.fromLatLngs(flat, { res: 9 });
+  assert.equal(byFeature.length, flat.length / 2);
+  for (const res of [0, 4, 9]) {
+    const got = byFeature.cluster(res);
+    same(got, byPoint.cluster(res), `MultiPoint, cluster res ${res}`, 0);
+    got.cells.slice(0, 50).forEach((c, k) => {
+      const members = Array.from(byFeature.members(c));
+      assert.deepEqual(members, Array.from(byPoint.members(c), (p) => owner[p]), `MultiPoint members of ${c.toString(16)}`);
+      assert.equal(got.properties[k].w, members.reduce((w, f) => w + f, 0));
+    });
+  }
   throws(() => ClusterIndex.fromGeoJSON([point([0, 0]), point([0])]), /feature 1 has no finite coordinates/);
   throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { res: 16 }), /res must be/);
   throws(() => ClusterIndex.fromGeoJSON([point([0, 0])], { map: (p) => p }), /map needs options.reduce/);

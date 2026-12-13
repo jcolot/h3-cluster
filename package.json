@@ -40,10 +40,11 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node test/cells.mjs && node test/views.mjs && tsc -p test",
+    "test": "node test/cells.mjs && node test/pack.mjs && node test/views.mjs && tsc -p test",
     "bench": "node bench/views.mjs",
     "bench:cluster": "node bench/cluster.mjs",
     "bench:filter": "node bench/filter.mjs",
+    "bench:pack": "node bench/pack.mjs",
     "size": "esbuild src/index.js --bundle --minify --format=esm | gzip -9 | wc -c"
   },
   "devDependencies": {

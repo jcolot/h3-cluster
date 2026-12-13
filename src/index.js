@@ -130,10 +130,177 @@ function sortOrder(keys) {
   return order;
 }
 
+/** Adds `v` to the total `hi + lo` at `t[i]`, `t[i + 3]`, keeping what rounding loses in `lo`. */
+function addTo(t, i, v) {
+  const a = t[i];
+  const s = a + v;
+  const w = s - a;
+  t[i] = s;
+  t[i + 3] += a - (s - w) + (v - w);
+}
+
+/** Inputs per block of `Totals`. */
+const SHIFT = 12;
+const BLOCK = 1 << SHIFT;
+
+/**
+ * Running totals of the centers of the active inputs, in sorted order, by
+ * blocks of 4096: within each block, and of the blocks before it. A range
+ * costs O(1); a change to some inputs, their blocks and one pass over the
+ * blocks. Each total is two numbers, whose sum is exact to about 1e-32 of
+ * it, so that differences between totals are as precise as sums.
+ */
+class Totals {
+  /** `vectors`: the unit vector of each sorted input, 3 numbers each. */
+  constructor(n, vectors) {
+    this.n = n;
+    const blocks = Math.floor(n / BLOCK) + 1;
+    /** Totals from the start of the block of each position, 6 numbers each. */
+    this.local = new Float64Array(6 * (n + 1));
+    this.localCount = new Uint16Array(n + 1);
+    /** Totals of each block, then of the blocks before each block. */
+    this.blockSums = new Float64Array(6 * blocks);
+    this.blockCounts = new Float64Array(blocks);
+    this.before = new Float64Array(6 * blocks);
+    this.beforeCount = new Float64Array(blocks);
+    /** Unit vectors, kept once inputs can be inactive. */
+    this.vectors = vectors;
+    /** Inputs whose mask is not 0 are inactive; null: all are active. */
+    this.mask = null;
+    for (let k = 0; k < blocks; k++) this.block(k);
+    this.prefix();
+    this.vectors = null;
+  }
+
+  /** Totals of block `k`, from `vectors` and `mask`. */
+  block(k) {
+    const { local, localCount, vectors, mask } = this;
+    const start = k * BLOCK;
+    const end = Math.min(start + BLOCK, this.n);
+    local.fill(0, 6 * start, 6 * start + 6);
+    localCount[start] = 0;
+    // Totals and what rounding loses, as in `addTo`.
+    let [x, y, z, ex, ey, ez] = [0, 0, 0, 0, 0, 0];
+    let count = 0;
+    for (let m = start; m < end; m++) {
+      if (mask === null || mask[m] === 0) {
+        let v = vectors[3 * m];
+        let s = x + v;
+        let w = s - x;
+        ex += x - (s - w) + (v - w);
+        x = s;
+        v = vectors[3 * m + 1];
+        s = y + v;
+        w = s - y;
+        ey += y - (s - w) + (v - w);
+        y = s;
+        v = vectors[3 * m + 2];
+        s = z + v;
+        w = s - z;
+        ez += z - (s - w) + (v - w);
+        z = s;
+        count++;
+      }
+      if (m + 1 < start + BLOCK) {
+        const at = 6 * (m + 1);
+        local[at] = x;
+        local[at + 1] = y;
+        local[at + 2] = z;
+        local[at + 3] = ex;
+        local[at + 4] = ey;
+        local[at + 5] = ez;
+        localCount[m + 1] = count;
+      }
+    }
+    this.blockSums.set([x, y, z, ex, ey, ez], 6 * k);
+    this.blockCounts[k] = count;
+  }
+
+  /** Totals of the blocks before each block. */
+  prefix() {
+    const { before, blockSums, blockCounts } = this;
+    const total = new Float64Array(6);
+    let count = 0;
+    for (let k = 0; k < blockCounts.length; k++) {
+      before.set(total, 6 * k);
+      this.beforeCount[k] = count;
+      for (let c = 0; c < 3; c++) {
+        addTo(total, c, blockSums[6 * k + c]);
+        total[c + 3] += blockSums[6 * k + c + 3];
+      }
+      count += blockCounts[k];
+    }
+  }
+
+  /** Number of active inputs from `a` to `b`. */
+  count(a, b) {
+    const [i, j] = [Math.floor(a / BLOCK), Math.floor(b / BLOCK)];
+    return this.beforeCount[j] - this.beforeCount[i] + this.localCount[b] - this.localCount[a];
+  }
+
+  /** Sum of the centers of the active inputs from `a` to `b`, component `c`. */
+  sum(a, b, c) {
+    const { before: t, local: l } = this;
+    const i = 6 * Math.floor(a / BLOCK) + c;
+    const j = 6 * Math.floor(b / BLOCK) + c;
+    const [p, q] = [6 * a + c, 6 * b + c];
+    // The four totals, summed without losing what they cancel (Neumaier).
+    // In one block, the blocks' totals are the same.
+    let s = l[q];
+    let x = -l[p];
+    let u = s + x;
+    let e = (Math.abs(s) >= Math.abs(x) ? s - u + x : x - u + s) + (l[q + 3] - l[p + 3]);
+    if (i === j) return u + e;
+    s = u;
+    x = t[j];
+    u = s + x;
+    e += Math.abs(s) >= Math.abs(x) ? s - u + x : x - u + s;
+    s = u;
+    x = -t[i];
+    u = s + x;
+    e += (Math.abs(s) >= Math.abs(x) ? s - u + x : x - u + s) + (t[j + 3] - t[i + 3]);
+    return u + e;
+  }
+
+  /** First active input from `a` to `b`, or -1. */
+  first(a, b) {
+    if (this.mask === null) return a < b ? a : -1;
+    if (a >= b || this.count(a, b) === 0) return -1;
+    while (a + 1 < b) {
+      const m = (a + b) >>> 1;
+      if (this.count(a, m) > 0) b = m;
+      else a = m;
+    }
+    return a;
+  }
+
+  /** Makes inputs inactive by `mask`, keeping their vectors. */
+  track(mask) {
+    const vectors = new Float64Array(3 * this.n);
+    for (let m = 0; m < this.n; m++) {
+      for (let c = 0; c < 3; c++) vectors[3 * m + c] = this.sum(m, m + 1, c);
+    }
+    this.vectors = vectors;
+    this.mask = mask;
+  }
+
+  /** After the inputs `changed` (ascending) turned active or inactive. */
+  update(changed) {
+    let last = -1;
+    for (const m of changed) {
+      const k = Math.floor(m / BLOCK);
+      if (k !== last) this.block(k);
+      last = k;
+    }
+    this.prefix();
+  }
+}
+
 /**
  * Properties of any range of the sorted inputs, from the user's `map` and
  * `reduce`. Blocks of 16, 256, 4096... inputs are reduced up front, so a
- * range takes at most 30 `reduce` calls per block size.
+ * range takes at most 30 `reduce` calls per block size. Inactive inputs
+ * are left out; a block without active inputs is null.
  *
  * Accumulators always come from `map`, never from a block: `reduce` can
  * change anything in them without touching the blocks.
@@ -143,6 +310,9 @@ class Aggregator {
   constructor(n, leaf, reduce) {
     this.leaf = leaf;
     this.reduce = reduce;
+    /** Whether the input at `m` is active, and the first active one from `a` to `b`, or -1. */
+    this.active = () => true;
+    this.first = (a, b) => (a < b ? a : -1);
     this.levels = [null];
     for (let size = 16; size <= n; size *= 16) {
       const blocks = new Array(Math.floor(n / size));
@@ -151,28 +321,209 @@ class Aggregator {
     }
   }
 
-  /** Properties of the inputs from `a` to `b` (not empty), as a new object. */
+  /** Properties of the active inputs from `a` to `b`, as a new object, or null if there are none. */
   range(a, b) {
-    const acc = this.leaf(a);
-    this.into(acc, a + 1, b);
+    const p = this.first(a, b);
+    if (p < 0) return null;
+    const acc = this.leaf(p);
+    this.into(acc, p + 1, b);
     return acc;
   }
 
-  /** Reduces the inputs from `a` to `b` into `acc`, in order. */
+  /** Reduces the active inputs from `a` to `b` into `acc`, in order. */
   into(acc, a, b) {
-    const { leaf, reduce, levels } = this;
+    const { leaf, reduce, levels, active } = this;
     const right = [];
+    const get = (k, at) => (k > 0 ? levels[k][at / 16 ** k] : active(at) ? leaf(at) : null);
     // Inputs, then blocks of 16, of 256...: from each end, those that are
     // not in a block of the next size.
     for (let k = 0, size = 1; a < b; k++, size *= 16) {
       const up = size * 16;
-      for (; a < b && a % up !== 0; a += size) reduce(acc, k === 0 ? leaf(a) : levels[k][a / size]);
+      for (; a < b && a % up !== 0; a += size) {
+        const props = get(k, a);
+        if (props) reduce(acc, props);
+      }
       while (a < b && b % up !== 0) {
         b -= size;
-        right.push(k === 0 ? leaf(b) : levels[k][b / size]);
+        const props = get(k, b);
+        if (props) right.push(props);
       }
     }
     for (let r = right.length - 1; r >= 0; r--) reduce(acc, right[r]);
+  }
+
+  /** After the inputs `changed` (ascending) turned active or inactive: their blocks, from the smallest. */
+  update(changed) {
+    for (let k = 1, size = 16; k < this.levels.length; k++, size *= 16) {
+      const blocks = this.levels[k];
+      let last = -1;
+      for (const m of changed) {
+        const j = Math.floor(m / size);
+        if (j === last || j >= blocks.length) continue;
+        blocks[j] = this.range(j * size, (j + 1) * size);
+        last = j;
+      }
+    }
+  }
+}
+
+/**
+ * `positions` sorted by `values[position]`, numbers that are not NaN,
+ * stable: a radix sort of their bits, 16 at a time, flipped so that they
+ * sort as unsigned integers. -0 comes before 0.
+ */
+function numberOrder(values, positions) {
+  const n = positions.length;
+  const bits = new Uint32Array(new Float64Array(1).buffer);
+  const little = new Uint8Array(new Float64Array([1]).buffer)[7] === 0x3f;
+  const [HIGH, LOW] = little ? [1, 0] : [0, 1];
+  const hi = new Uint32Array(n);
+  const lo = new Uint32Array(n);
+  const word = new Float64Array(bits.buffer);
+  for (let t = 0; t < n; t++) {
+    word[0] = values[positions[t]];
+    const negative = bits[HIGH] >>> 31;
+    hi[t] = negative ? ~bits[HIGH] >>> 0 : (bits[HIGH] | 0x80000000) >>> 0;
+    lo[t] = negative ? ~bits[LOW] >>> 0 : bits[LOW];
+  }
+  let order = new Uint32Array(n);
+  for (let t = 0; t < n; t++) order[t] = t;
+  let next = new Uint32Array(n);
+  const counts = new Uint32Array(65536);
+  for (const [words, shift] of [[lo, 0], [lo, 16], [hi, 0], [hi, 16]]) {
+    counts.fill(0);
+    for (let t = 0; t < n; t++) counts[(words[t] >>> shift) & 65535]++;
+    if (n === 0 || counts[(words[0] >>> shift) & 65535] === n) continue;
+    let total = 0;
+    for (let d = 0; d < 65536; d++) [counts[d], total] = [total, total + counts[d]];
+    for (let t = 0; t < n; t++) {
+      const p = order[t];
+      next[counts[(words[p] >>> shift) & 65535]++] = p;
+    }
+    [order, next] = [next, order];
+  }
+  for (let t = 0; t < n; t++) order[t] = positions[order[t]];
+  return order;
+}
+
+/** Values that no range contains. */
+const missing = (v) => v === null || v === undefined || v !== v;
+
+/**
+ * A filter on one value of the inputs, like a crossfilter dimension. Views
+ * show the inputs that every dimension of the index keeps.
+ */
+class Dimension {
+  #values;
+  #change;
+  #release;
+  /** Sorted positions, by value, those with a missing value last; and how many have one. */
+  #byValue = null;
+  #valid = 0;
+  /** The filter: null for none, [a, b] for the values from `#byValue[a]` to `#byValue[b]` (excluded), or a function. */
+  #state = null;
+
+  constructor(values, change, release) {
+    this.#values = values;
+    this.#change = change;
+    this.#release = release;
+  }
+
+  #sort() {
+    if (this.#byValue) return;
+    const v = this.#values;
+    const n = v.length;
+    const sorted = new Uint32Array(n);
+    let valid = 0;
+    let end = n;
+    for (let m = 0; m < n; m++) {
+      if (missing(v[m])) sorted[--end] = m;
+      else sorted[valid++] = m;
+    }
+    if (v instanceof Float64Array) sorted.set(numberOrder(v, sorted.subarray(0, valid)));
+    else sorted.subarray(0, valid).sort((a, b) => (v[a] < v[b] ? -1 : v[a] > v[b] ? 1 : a - b));
+    this.#byValue = sorted;
+    this.#valid = valid;
+  }
+
+  /** First position in `#byValue` whose value is `x` or more. */
+  #lowerBound(x) {
+    const v = this.#values;
+    const sorted = this.#byValue;
+    let [a, b] = [0, this.#valid];
+    while (a < b) {
+      const m = (a + b) >>> 1;
+      if (v[sorted[m]] < x) a = m + 1;
+      else b = m;
+    }
+    return a;
+  }
+
+  #check() {
+    if (this.#values === null) throw new Error('this dimension was disposed of');
+  }
+
+  /**
+   * Keeps the inputs whose value is at least `lo` and less than `hi`, like
+   * crossfilter: `filterRange(4.5, Infinity)` for 4.5 and more. Inputs
+   * without a value (undefined, null or NaN) are left out.
+   */
+  filterRange(lo, hi) {
+    this.#check();
+    if (missing(lo) || missing(hi)) throw new TypeError('filterRange needs two values, lo and hi');
+    this.#sort();
+    const sorted = this.#byValue;
+    const a = this.#lowerBound(lo);
+    const b = Math.max(a, this.#lowerBound(hi));
+    const state = this.#state;
+    if (state === null) {
+      this.#change({ exclude: [sorted.subarray(0, a), sorted.subarray(b)] });
+    } else if (Array.isArray(state)) {
+      // Only the inputs between the old and new bounds change.
+      const [a0, b0] = state;
+      const part = (x, y) => sorted.subarray(x, Math.max(x, y));
+      this.#change({
+        include: [part(a, Math.min(b, a0)), part(Math.max(a, b0), b)],
+        exclude: [part(a0, Math.min(b0, a)), part(Math.max(a0, b), b0)],
+      });
+    } else {
+      const keep = new Uint8Array(sorted.length);
+      for (let t = a; t < b; t++) keep[sorted[t]] = 1;
+      this.#change({ keep: (m) => keep[m] === 1 });
+    }
+    this.#state = [a, b];
+    return this;
+  }
+
+  /** Keeps the inputs for which `fn(value)` is truthy. */
+  filterFunction(fn) {
+    this.#check();
+    if (typeof fn !== 'function') throw new TypeError('filterFunction needs a function');
+    const v = this.#values;
+    this.#change({ keep: (m) => fn(v[m]) });
+    this.#state = fn;
+    return this;
+  }
+
+  /** Removes this dimension's filter. */
+  filterAll() {
+    this.#check();
+    const state = this.#state;
+    if (Array.isArray(state)) {
+      const sorted = this.#byValue;
+      this.#change({ include: [sorted.subarray(0, state[0]), sorted.subarray(state[1])] });
+    } else if (state !== null) this.#change({ keep: () => true });
+    this.#state = null;
+    return this;
+  }
+
+  /** Removes the filter, and frees the dimension: an index has at most 32 of them. */
+  dispose() {
+    if (this.#values === null) return;
+    this.filterAll();
+    this.#release();
+    this.#values = null;
+    this.#byValue = null;
   }
 }
 
@@ -754,8 +1105,10 @@ export class ClusterIndex {
   #keys;
   /** Position in the input of each sorted key. */
   #order;
-  /** Running totals of the centers, 6 numbers per cell, from 0. */
-  #sums;
+  /** Running totals of the centers of the active cells. */
+  #totals;
+  /** Dimensions in use, one bit each. */
+  #dimensions = 0;
   /** Properties of ranges of cells, if there are any. */
   #aggregator = null;
   /** Clusters of fewer points or cells are shown as their points or cells. */
@@ -817,11 +1170,8 @@ export class ClusterIndex {
     const sorted = new Float64Array(n);
     for (let m = 0; m < n; m++) sorted[m] = keys[order[m]];
 
-    // Running totals of the centers, as unit vectors. Each total is two
-    // numbers, whose sum is exact to about 1e-32 of it, so that differences
-    // between totals are as precise as sums.
-    const sums = new Float64Array(6 * (n + 1));
-    const total = new Float64Array(6);
+    // Unit vectors of the centers, in sorted order, for their running totals.
+    const sortedVectors = new Float64Array(3 * n);
     for (let m = 0; m < n; m++) {
       if (vectors) {
         const p = 3 * order[m];
@@ -835,14 +1185,7 @@ export class ClusterIndex {
         const hi = Math.floor(key / P32);
         decode(0x08000000 + res * 2 ** 20 + hi, key - hi * P32, m, vector, 0);
       }
-      for (let c = 0; c < 3; c++) {
-        const [a, b] = [total[c], vector[c]];
-        const s = a + b;
-        const v = s - a;
-        total[c] = s;
-        total[c + 3] += a - (s - v) + (b - v);
-      }
-      sums.set(total, 6 * (m + 1));
+      sortedVectors.set(vector, 3 * m);
     }
     // Positions in the input: features without a geometry are not indexed.
     const ids = points?.ids;
@@ -851,7 +1194,7 @@ export class ClusterIndex {
     this.#features = points?.features ?? null;
     this.#keys = sorted;
     this.#order = order;
-    this.#sums = sums;
+    this.#totals = new Totals(n, sortedVectors);
     if (agg) this.#aggregator = new Aggregator(n, (m) => agg.map(order[m]), agg.reduce);
     this.#minPoints = minPoints;
     /** Finest resolution that can be clustered. */
@@ -934,7 +1277,81 @@ export class ClusterIndex {
    */
   members(cell) {
     const [a, b] = this.#range(cell);
-    return this.#order.slice(a, b);
+    if (this.#totals.mask === null) return this.#order.slice(a, b);
+    const out = new Uint32Array(this.#totals.count(a, b));
+    for (let p = a, k = 0; p < b; p++) if (this.#active(p)) out[k++] = this.#order[p];
+    return out;
+  }
+
+  /**
+   * A filter on a value of each point or cell, like a crossfilter
+   * dimension: `value(index)` gives that of the input at `index`, a number
+   * or anything compared with `<`. Views, `cluster`, `leaves`, `members` and
+   * `features` then leave out the inputs that any dimension filters out,
+   * along with their properties. Changing a filter updates the index; a
+   * range changes only the inputs between its old and new bounds.
+   */
+  dimension(value) {
+    if (typeof value !== 'function') throw new TypeError('dimension needs a function');
+    let k = 0;
+    while (k < 32 && this.#dimensions & (2 ** k)) k++;
+    if (k === 32) throw new RangeError('an index has at most 32 dimensions: dispose of one first');
+    const bit = 2 ** k;
+    const n = this.length;
+    let values = new Array(n);
+    let numbers = true;
+    for (let m = 0; m < n; m++) {
+      const v = value(this.#order[m]);
+      values[m] = v;
+      if (typeof v !== 'number') numbers = false;
+    }
+    if (numbers) values = Float64Array.from(values);
+    this.#dimensions |= bit;
+    return new Dimension(values, (change) => this.#filter(bit, change), () => {
+      this.#dimensions &= ~bit;
+    });
+  }
+
+  /**
+   * Sets or clears `bit` in the mask: of every input by `keep(m)`, or of
+   * those in `include` and `exclude`, lists of sorted positions. Then
+   * updates the totals and properties of the inputs that turned active or
+   * inactive.
+   */
+  #filter(bit, { keep, include = [], exclude = [] }) {
+    const totals = this.#totals;
+    const n = this.length;
+    if (totals.mask === null) {
+      if (!keep && exclude.every((list) => list.length === 0)) return;
+      const mask = new Uint32Array(n);
+      totals.track(mask);
+      const agg = this.#aggregator;
+      if (agg) {
+        agg.active = (m) => mask[m] === 0;
+        agg.first = (a, b) => totals.first(a, b);
+      }
+    }
+    const mask = totals.mask;
+    const changed = [];
+    let sorted = true;
+    const set = (m, out) => {
+      const old = mask[m];
+      const now = (out ? old | bit : old & ~bit) >>> 0;
+      if (now === old) return;
+      mask[m] = now;
+      if ((old === 0) !== (now === 0)) {
+        if (changed.length && changed[changed.length - 1] > m) sorted = false;
+        changed.push(m);
+      }
+    };
+    if (keep) for (let m = 0; m < n; m++) set(m, !keep(m));
+    for (const list of exclude) for (const m of list) set(m, true);
+    for (const list of include) for (const m of list) set(m, false);
+    if (changed.length === 0) return;
+    const ascending = Uint32Array.from(changed);
+    if (!sorted) ascending.sort();
+    totals.update(ascending);
+    this.#aggregator?.update(ascending);
   }
 
   /** Sorted positions of the inputs inside `cell`, as [start, end]. */
@@ -958,15 +1375,22 @@ export class ClusterIndex {
     return this.#keys.length;
   }
 
-  /** Sum of the centers of the cells from `a` to `b`, component `c`. */
+  /** Sum of the centers of the active cells from `a` to `b`, component `c`. */
   #sum(a, b, c) {
-    const s = this.#sums;
-    return s[6 * b + c] - s[6 * a + c] + (s[6 * b + c + 3] - s[6 * a + c + 3]);
+    return this.#totals.sum(a, b, c);
   }
 
-  /** Adds the cell `prefix` at `res`, made of the cells from `a` to `b`. */
+  /** Whether the cell at sorted position `m` is active. */
+  #active(m) {
+    const mask = this.#totals.mask;
+    return mask === null || mask[m] === 0;
+  }
+
+  /** Adds the cell `prefix` at `res`, made of the cells from `a` to `b`, if any of them is active. */
   #add(candidates, prefix, res, a, b) {
-    candidates.add(prefix, res, b - a, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b);
+    const count = this.#totals.count(a, b);
+    if (count === 0) return;
+    candidates.add(prefix, res, count, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b);
   }
 
   /**
@@ -1002,8 +1426,11 @@ export class ClusterIndex {
     out.properties = new Array(merged.seeds.length);
     for (let m = 0; m < out.properties.length; m++) {
       const r = ranges(m);
-      const acc = agg.range(r[0], r[1]);
-      for (let t = 2; t < r.length; t += 2) agg.into(acc, r[t], r[t + 1]);
+      let acc = null;
+      for (let t = 0; t < r.length; t += 2) {
+        if (acc) agg.into(acc, r[t], r[t + 1]);
+        else acc = agg.range(r[t], r[t + 1]);
+      }
       out.properties[m] = acc;
     }
     return out;
@@ -1043,11 +1470,19 @@ export class ClusterIndex {
     if (!Number.isInteger(offset) || offset < 0) throw new RangeError('offset must be an integer >= 0');
     const ranges = this.#ranges(clusters, i);
     const out = [];
+    const totals = this.#totals;
     for (let t = 0; t < ranges.length && out.length < limit; t += 2) {
       const [a, b] = [ranges[t], ranges[t + 1]];
-      const skip = Math.min(offset, b - a);
-      offset -= skip;
-      for (let p = a + skip; p < b && out.length < limit; p++) out.push(this.#order[p]);
+      const count = totals.count(a, b);
+      if (offset >= count) {
+        offset -= count;
+        continue;
+      }
+      for (let p = a; p < b && out.length < limit; p++) {
+        if (!this.#active(p)) continue;
+        if (offset > 0) offset--;
+        else out.push(this.#order[p]);
+      }
     }
     return Uint32Array.from(out);
   }
@@ -1077,7 +1512,11 @@ export class ClusterIndex {
         };
         continue;
       }
-      const p = this.#ranges(clusters, i)[0];
+      const ranges = this.#ranges(clusters, i);
+      let p = -1;
+      for (let t = 0; t < ranges.length && p < 0; t += 2) p = this.#totals.first(ranges[t], ranges[t + 1]);
+      // A result from before a filter change: its point may be filtered out.
+      if (p < 0) p = ranges[0];
       if (!this.#features) {
         out[i] = { type: 'Feature', id: this.#order[p], properties: properties?.[i] ?? {}, geometry: point };
         continue;
@@ -1122,6 +1561,7 @@ export class ClusterIndex {
       const cells = old.members.slice(old.offsets[m], old.offsets[m + 1]).sort((a, b) => c.start[a] - c.start[b]);
       for (const i of cells) {
         for (let p = c.start[i]; p < c.end[i]; p++) {
+          if (!this.#active(p)) continue;
           const [x, y, z] = [this.#sum(p, p + 1, 0), this.#sum(p, p + 1, 1), this.#sum(p, p + 1, 2)];
           if (!region.inside(x, y, z)) continue;
           const seed = c.count.length;
@@ -1158,7 +1598,7 @@ export class ClusterIndex {
       const s = span(res);
       a = lowerBound(keys, a, b, prefix * s);
       b = lowerBound(keys, a, b, (prefix + 1) * s);
-      if (a === b) return;
+      if (a === b || this.#totals.count(a, b) === 0) return;
       const overlap = region.overlap(prefix, res);
       if (overlap === NONE) return;
       if (overlap === PARTIAL && res < finest && b - a > FEW) {
@@ -1220,7 +1660,9 @@ export class ClusterIndex {
     const c = new Candidates();
     for (let r = 0; r < ranges.length; r += 2) {
       this.#split(ranges[r], ranges[r + 1], coarse, (_, a, b) => {
-        const sinLat = this.#sum(a, a + 1, 2);
+        const p = this.#totals.first(a, b);
+        if (p < 0) return;
+        const sinLat = this.#sum(p, p + 1, 2);
         const res = view.resolution(Math.sqrt(Math.max(1 - sinLat * sinLat, 0)), finest);
         this.#split(a, b, res, (prefix, start, end) => this.#add(c, prefix, res, start, end));
       });

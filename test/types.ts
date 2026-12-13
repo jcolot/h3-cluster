@@ -57,6 +57,12 @@ const airports = {
 };
 const geo = ClusterIndex.fromGeoJSON(airports, { map: (p) => ({ pax: p.pax }), reduce: (acc, p) => void (acc.pax += p.pax) });
 geo.clusterGlobe(0, 0, 180, 10).properties[0].pax satisfies number;
+const mag = geo.dimension((i) => airports.features[i].properties.pax);
+mag.filterRange(10, Infinity).filterFunction((v) => v > 3) satisfies typeof mag;
+// @ts-expect-error: a range of numbers
+mag.filterRange('a', 'b');
+geo.dimension((i) => airports.features[i].properties.name).filterRange('A', 'D');
+mag.filterAll().dispose();
 const copied = ClusterIndex.fromGeoJSON(airports.features, { res: 9, reduce: (acc, p) => void (acc.pax += p.pax) });
 copied.cluster(0).properties[0].name satisfies string;
 // @ts-expect-error: no properties without reduce

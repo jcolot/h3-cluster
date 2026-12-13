@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>h3-cluster: power plants by fuel</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+<style>
+  :root { font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #1f2328; }
+  html, body { margin: 0; height: 100%; }
+  #map { position: absolute; inset: 0; }
+  #panel {
+    position: absolute; top: 12px; left: 12px; width: 280px; max-height: calc(100% - 24px); overflow: auto;
+    box-sizing: border-box; padding: 12px 14px; background: rgba(255, 255, 255, 0.95); border-radius: 8px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+  }
+  h1 { font-size: 15px; margin: 0 0 2px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #59636e; margin: 14px 0 6px; }
+  #status { color: #59636e; margin: 0; }
+  .fuels { display: grid; grid-template-columns: auto 1fr auto; gap: 3px 8px; align-items: center; }
+  .fuels label { display: contents; cursor: pointer; }
+  .swatch { width: 11px; height: 11px; border-radius: 50%; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+  .count { text-align: right; color: #59636e; font-variant-numeric: tabular-nums; }
+  input[type='range'] { width: 100%; margin: 2px 0 0; }
+  .row { display: flex; justify-content: space-between; }
+  .value { font-variant-numeric: tabular-nums; color: #59636e; }
+  .choice { display: flex; gap: 12px; }
+  #timings { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #59636e; margin: 0; white-space: pre; }
+  footer { margin-top: 12px; font-size: 11px; color: #59636e; }
+  .maplibregl-popup-content { font: 12px/1.4 system-ui, sans-serif; padding: 8px 10px; }
+  .popup table { border-collapse: collapse; }
+  .popup td { padding: 1px 6px 1px 0; font-variant-numeric: tabular-nums; }
+  .popup td.num { text-align: right; }
+  .popup .head { font-weight: 600; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<aside id="panel">
+  <h1>Power plants by fuel</h1>
+  <p id="status">Loading 35,000 power plants…</p>
+
+  <h2>Fuels</h2>
+  <div class="fuels" id="fuels"></div>
+
+  <h2>Filters</h2>
+  <div class="row"><span>Capacity at least</span><span class="value" id="capacity-value">any</span></div>
+  <input type="range" id="capacity" min="0" max="4" step="0.05" value="0">
+  <div class="row"><span>Commissioned since</span><span class="value" id="year-value">any year</span></div>
+  <input type="range" id="year" min="1899" max="2020" step="1" value="1899">
+
+  <h2>Display</h2>
+  <div class="choice">
+    <span>Dots sized by</span>
+    <label><input type="radio" name="size" value="plants" checked> plants</label>
+    <label><input type="radio" name="size" value="mw"> MW</label>
+  </div>
+  <div class="choice">
+    <span>Map</span>
+    <label><input type="radio" name="projection" value="mercator" checked> flat</label>
+    <label><input type="radio" name="projection" value="globe"> globe</label>
+  </div>
+  <div class="row"><span>Merge radius</span><span class="value" id="radius-value">60 px</span></div>
+  <input type="range" id="radius" min="20" max="140" step="5" value="60">
+
+  <h2>Timings</h2>
+  <p id="timings">–</p>
+
+  <footer>
+    Data: <a href="https://datasets.wri.org/dataset/globalpowerplantdatabase">WRI Global Power Plant Database</a>
+    v1.3 (CC BY 4.0). Hover a cluster for its fuels, click it for its largest plants.
+  </footer>
+</aside>
+
+<script type="module">
+import { ClusterIndex, packFeatures } from '../src/index.js';
+
+const DATA = 'https://raw.githubusercontent.com/wri/global-power-plant-database/master/output_database/global_power_plant_database.csv';
+const FUELS = ['Solar', 'Wind', 'Hydro', 'Gas', 'Coal', 'Oil', 'Nuclear', 'Other'];
+const COLORS = ['#e8b500', '#4fb3a9', '#3b78c4', '#f28e2b', '#3f3f46', '#a0522d', '#b07aa1', '#9ca3af'];
+const ICON = 32; // radius of the dot icons, in CSS pixels
+
+const $ = (id) => document.getElementById(id);
+const fmt = new Intl.NumberFormat('en');
+const mwText = (mw) => (mw >= 1000 ? `${(mw / 1000).toFixed(mw >= 1e4 ? 0 : 1)} GW` : `${Math.round(mw)} MW`);
+const ms = (t) => `${t.toFixed(t < 10 ? 2 : 1).padStart(6)} ms`;
+
+// ------------------------------------------------------------------ data
+
+/** Rows of a CSV file, with quoted fields. */
+function parseCSV(text) {
+  const rows = [];
+  let row = [];
+  let start = 0;
+  let i = 0;
+  const n = text.length;
+  while (i <= n) {
+    if (text[i] === '"') {
+      // A quoted field: "" is a quote.
+      let field = '';
+      let j = i + 1;
+      for (;;) {
+        const q = text.indexOf('"', j);
+        if (q < 0) throw new Error('unclosed quote');
+        field += text.slice(j, q);
+        if (text[q + 1] === '"') {
+          field += '"';
+          j = q + 2;
+        } else {
+          i = q + 1;
+          break;
+        }
+      }
+      row.push(field);
+      if (text[i] === '\r') i++;
+      if (text[i] === '\n' || i >= n) {
+        rows.push(row);
+        row = [];
+      }
+      start = ++i;
+      continue;
+    }
+    const c = text[i];
+    if (c === ',' || c === '\n' || i === n) {
+      row.push(text.slice(start, text[i - 1] === '\r' && c === '\n' ? i - 1 : i));
+      if (c !== ',') {
+        if (row.length > 1 || row[0] !== '') rows.push(row);
+        row = [];
+      }
+      start = i + 1;
+    }
+    i++;
+  }
+  return rows;
+}
+
+async function load() {
+  const text = await (await fetch(DATA)).text();
+  const [header, ...rows] = parseCSV(text);
+  const col = Object.fromEntries(header.map((name, k) => [name, k]));
+  const n = rows.length;
+  const plants = {
+    n,
+    coords: new Float64Array(2 * n),
+    fuel: new Uint8Array(n),
+    mw: new Float64Array(n),
+    year: new Float64Array(n),
+    name: new Array(n),
+    country: new Array(n),
+  };
+  rows.forEach((r, i) => {
+    plants.coords[2 * i] = Number(r[col.latitude]);
+    plants.coords[2 * i + 1] = Number(r[col.longitude]);
+    const f = FUELS.indexOf(r[col.primary_fuel]);
+    plants.fuel[i] = f < 0 ? FUELS.length - 1 : f;
+    plants.mw[i] = Number(r[col.capacity_mw]);
+    plants.year[i] = r[col.commissioning_year] === '' ? NaN : Math.floor(Number(r[col.commissioning_year]));
+    plants.name[i] = r[col.name];
+    plants.country[i] = r[col.country_long];
+  });
+  return plants;
+}
+
+// ------------------------------------------------------------------- map
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/positron',
+  center: [10, 30],
+  zoom: 1.6,
+  attributionControl: { compact: true },
+});
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+
+/** A circle icon of radius ICON, drawn at twice the resolution. */
+function circleImage(color) {
+  const size = 4 * ICON;
+  const canvas = Object.assign(document.createElement('canvas'), { width: size, height: size });
+  const context = canvas.getContext('2d');
+  context.beginPath();
+  context.arc(size / 2, size / 2, size / 2 - 3, 0, 2 * Math.PI);
+  context.fillStyle = color;
+  context.fill();
+  context.lineWidth = 5;
+  context.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+  context.stroke();
+  return context.getImageData(0, 0, size, size);
+}
+
+const mapReady = new Promise((done) => map.on('load', done));
+await mapReady;
+FUELS.forEach((_, c) => map.addImage(`dot-${c}`, circleImage(COLORS[c]), { pixelRatio: 2 }));
+map.addSource('dots', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+map.addLayer({
+  id: 'dots',
+  type: 'symbol',
+  source: 'dots',
+  layout: {
+    'icon-image': ['concat', 'dot-', ['to-string', ['get', 'category']]],
+    'icon-size': ['get', 'iconSize'],
+    'icon-offset': ['get', 'iconOffset'],
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': true,
+    // Small dots over large ones.
+    'symbol-sort-key': ['-', ['get', 'radius']],
+  },
+});
+
+// ----------------------------------------------------------------- index
+
+const plants = await load();
+let t0 = performance.now();
+const index = ClusterIndex.fromLatLngs(plants.coords, {
+  map: (i) => {
+    const n = [0, 0, 0, 0, 0, 0, 0, 0];
+    const mw = [0, 0, 0, 0, 0, 0, 0, 0];
+    n[plants.fuel[i]] = 1;
+    mw[plants.fuel[i]] = plants.mw[i];
+    return { n, mw };
+  },
+  reduce: (acc, p) => {
+    for (let c = 0; c < 8; c++) {
+      acc.n[c] += p.n[c];
+      acc.mw[c] += p.mw[c];
+    }
+  },
+});
+const buildMs = performance.now() - t0;
+const fuelDim = index.dimension((i) => plants.fuel[i]);
+const capacityDim = index.dimension((i) => plants.mw[i]);
+const yearDim = index.dimension((i) => plants.year[i]);
+
+// ---------------------------------------------------------------- panel
+
+const enabled = FUELS.map(() => true);
+$('fuels').innerHTML = FUELS.map((fuel, c) => `
+  <label><input type="checkbox" data-fuel="${c}" checked>
+  <span><span class="swatch" style="background:${COLORS[c]}"></span>${fuel}</span>
+  <span class="count" id="count-${c}"></span></label>`).join('');
+
+let filterMs = 0;
+function filter() {
+  const t = performance.now();
+  if (enabled.every(Boolean)) fuelDim.filterAll();
+  else fuelDim.filterFunction((f) => enabled[f]);
+  const lg = Number($('capacity').value);
+  const min = 10 ** lg;
+  if (lg === 0) capacityDim.filterAll();
+  else capacityDim.filterRange(min, Infinity);
+  $('capacity-value').textContent = lg === 0 ? 'any' : mwText(min);
+  const since = Number($('year').value);
+  if (since === Number($('year').min)) yearDim.filterAll();
+  else yearDim.filterRange(since, Infinity);
+  $('year-value').textContent = since === Number($('year').min) ? 'any year' : `${since} (known years only)`;
+  filterMs = performance.now() - t;
+  update();
+}
+
+$('fuels').addEventListener('change', (e) => {
+  enabled[e.target.dataset.fuel] = e.target.checked;
+  filter();
+});
+$('capacity').addEventListener('input', filter);
+$('year').addEventListener('input', filter);
+$('radius').addEventListener('input', () => {
+  $('radius-value').textContent = `${$('radius').value} px`;
+  update();
+});
+for (const input of document.querySelectorAll('input[name=size]')) input.addEventListener('change', update);
+for (const input of document.querySelectorAll('input[name=projection]')) {
+  input.addEventListener('change', () => {
+    map.setProjection({ type: input.value });
+    requestAnimationFrame(update);
+  });
+}
+
+// ---------------------------------------------------------------- views
+
+let view = null;
+function update() {
+  const radius = Number($('radius').value);
+  const t0 = performance.now();
+  if (map.getProjection()?.type === 'globe') {
+    const { lat, lng } = map.getCenter();
+    const { clientWidth: width, clientHeight: height } = map.getContainer();
+    view = index.clusterGlobeView({ lat, lng, zoom: map.getZoom(), width, height, radius, renderer: 'maplibre' });
+  } else {
+    view = index.clusterView(map.getBounds().toArray(), map.getZoom(), radius);
+  }
+  const t1 = performance.now();
+  const byMW = document.querySelector('input[name=size]:checked').value === 'mw';
+  const dots = packFeatures(view, (i) => (byMW ? view.properties[i].mw : view.properties[i].n), {
+    iconRadius: ICON,
+    // 5 px for 10 MW, 13 px for 1 GW, 26 px for 700 GW.
+    size: byMW ? (total) => 4 + 4.5 * Math.log10(1 + total / 10) : undefined,
+  });
+  const t2 = performance.now();
+  map.getSource('dots').setData({ type: 'FeatureCollection', features: dots });
+  const t3 = performance.now();
+
+  // The plants kept, by fuel: the base cells' properties.
+  const world = index.cluster(0);
+  const kept = FUELS.map(() => 0);
+  let total = 0;
+  for (const p of world.properties) p.n.forEach((v, c) => (kept[c] += v));
+  for (const v of kept) total += v;
+  kept.forEach((v, c) => ($(`count-${c}`).textContent = fmt.format(v)));
+  $('status').textContent = `${fmt.format(total)} of ${fmt.format(plants.n)} plants · ${fmt.format(view.counts.length)} clusters on screen`;
+  $('timings').textContent = [
+    `build index  ${ms(buildMs)}`,
+    `last filter  ${ms(filterMs)}`,
+    `view         ${ms(t1 - t0)}`,
+    `pack ${String(dots.length).padStart(5)} dots ${ms(t2 - t1).trimStart()}`,
+    `setData      ${ms(t3 - t2)}`,
+  ].join('\n');
+}
+map.on('moveend', update);
+update();
+
+// --------------------------------------------------------------- popups
+
+const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, maxWidth: '320px' });
+const at = (i) => [view.centers[2 * i + 1], view.centers[2 * i]];
+
+map.on('mousemove', 'dots', (e) => {
+  map.getCanvas().style.cursor = 'pointer';
+  const i = e.features[0].properties.cluster_id;
+  const { n, mw } = view.properties[i];
+  const rows = FUELS.map((fuel, c) => [c, fuel]).filter(([c]) => n[c] > 0).sort((a, b) => n[b[0]] - n[a[0]]);
+  const totalMW = mw.reduce((a, b) => a + b, 0);
+  popup.setLngLat(at(i)).setHTML(`<div class="popup">
+    <div class="head">${fmt.format(view.counts[i])} plant${view.counts[i] > 1 ? 's' : ''} · ${mwText(totalMW)}</div>
+    <table>${rows.map(([c, fuel]) => `<tr>
+      <td><span class="swatch" style="background:${COLORS[c]}"></span>${fuel}</td>
+      <td class="num">${fmt.format(n[c])}</td><td class="num">${mwText(mw[c])}</td></tr>`).join('')}</table>
+    </div>`).addTo(map);
+});
+map.on('mouseleave', 'dots', () => {
+  map.getCanvas().style.cursor = '';
+  popup.remove();
+});
+
+const details = new maplibregl.Popup({ maxWidth: '360px' });
+map.on('click', 'dots', (e) => {
+  const i = e.features[0].properties.cluster_id;
+  const largest = Array.from(index.leaves(view, i, Infinity)).sort((a, b) => plants.mw[b] - plants.mw[a]).slice(0, 10);
+  popup.remove();
+  details.setLngLat(at(i)).setHTML(`<div class="popup">
+    <div class="head">Largest plants of ${fmt.format(view.counts[i])}</div>
+    <table>${largest.map((p) => `<tr>
+      <td><span class="swatch" style="background:${COLORS[plants.fuel[p]]}"></span>${escape(plants.name[p])}</td>
+      <td>${escape(plants.country[p])}</td><td class="num">${mwText(plants.mw[p])}</td></tr>`).join('')}</table>
+    </div>`).addTo(map);
+});
+
+function escape(text) {
+  return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+</script>
+</body>
+</html>

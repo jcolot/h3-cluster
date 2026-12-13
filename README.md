@@ -1,7 +1,7 @@
 # h3-cluster
 
 Cluster points or [H3](https://h3geo.org) cells for map markers, on flat maps and on globes, in plain JavaScript: no H3
-library, no WebAssembly, no dependencies, 16 KB gzipped.
+library, no WebAssembly, no dependencies, 17 KB gzipped.
 
 ```js
 import { ClusterIndex } from 'h3-cluster';
@@ -124,6 +124,61 @@ type.filterFunction((t) => t === 'earthquake');
 milliseconds. `filterFunction` goes through every point. Results from before a change still work with `leaves` and
 `features`, which give the points kept now: take a new view after a change.
 
+## Categories
+
+Instead of one circle, a cluster can show one dot per category, packed around its center, with each dot's area in
+proportion to its share of the points. Count the categories with `map` and `reduce`, then `packFeatures` turns a
+view into one feature per dot:
+
+```js
+import { ClusterIndex, packFeatures } from 'h3-cluster';
+
+const FUELS = ['Solar', 'Wind', 'Hydro', 'Gas', 'Coal', 'Nuclear', 'Other'];
+const COLORS = ['#edc948', '#76b7b2', '#4e79a7', '#f28e2b', '#59504a', '#b07aa1', '#bab0ac'];
+const fuel = (p) => {
+  const c = FUELS.indexOf(p.primary_fuel);
+  return c < 0 ? FUELS.length - 1 : c; // anything else: Other
+};
+const index = ClusterIndex.fromGeoJSON(plants, {
+  map: (p) => ({ fuels: FUELS.map((_, c) => +(fuel(p) === c)) }),
+  reduce: (acc, p) => p.fuels.forEach((n, c) => (acc.fuels[c] += n)),
+});
+
+// A circle icon of radius 32 per category, drawn by a symbol layer.
+function circleImage(radius, color) {
+  const context = Object.assign(document.createElement('canvas'), { width: 2 * radius, height: 2 * radius }).getContext('2d');
+  context.fillStyle = color;
+  context.arc(radius, radius, radius - 1, 0, 2 * Math.PI);
+  context.fill();
+  return context.getImageData(0, 0, 2 * radius, 2 * radius);
+}
+FUELS.forEach((_, c) => map.addImage(`dot-${c}`, circleImage(32, COLORS[c])));
+map.addLayer({
+  id: 'dots', type: 'symbol', source: 'dots',
+  layout: {
+    'icon-image': ['concat', 'dot-', ['to-string', ['get', 'category']]],
+    'icon-size': ['get', 'iconSize'],
+    'icon-offset': ['get', 'iconOffset'], // pixels, divided by the icon size
+    'icon-allow-overlap': true,
+    'icon-ignore-placement': true,
+  },
+});
+
+function update() {
+  const view = index.clusterView(map.getBounds().toArray(), map.getZoom(), 60);
+  const dots = packFeatures(view, (i) => view.properties[i].fuels, { iconRadius: 32 });
+  map.getSource('dots').setData({ type: 'FeatureCollection', features: dots });
+}
+```
+
+The offsets are in pixels, so the dots keep their places while the map zooms. Packs are larger than single circles:
+merge clusters from about twice the `extent` of a typical pack (60 pixels here), or they overlap.
+
+The layout is fixed, without search, so that a category stays on the same side of its clusters, and a small change of
+the counts moves the dots a little: the large categories go around a ring in their order, from the top, clockwise,
+each touching the next, with the largest in the middle if that makes the pack smaller; each small one goes in the
+direction of its place between them, as close to the center as it fits. A pack of 8 categories takes about 4 µs.
+
 ## API
 
 ### `ClusterIndex.fromLatLngs(coords, { res, minPoints, map, reduce })`
@@ -225,6 +280,21 @@ returns the dimension:
 Positions, in the input, of the points or cells inside `cell` (a hex string or a bigint): a cluster's cell, or one of
 its `memberCells`, to list what a cluster contains.
 
+### `packCircles(counts, { size, minRadius })`
+
+One circle per category of a cluster: `counts[c]` points of category `c`, none for 0. `size(total)` is the radius in
+pixels of a circle of all the points (default `8 + 6 log10(total)`: 8 for 1 point, 20 for 100, 32 for 10,000), which
+the categories share in proportion to their counts; `minRadius` is the smallest circle (default 2.5). Returns `x`,
+`y` (pixels from the cluster's center, y down) and `r` for each category, and `extent`, the radius of a circle
+around them all.
+
+### `packFeatures(clusters, counts, { size, minRadius, iconRadius })`
+
+A view as GeoJSON points, one per category of each cluster, at its center: `counts(i)` gives the counts by category of
+cluster `i`. Each has the properties `cluster_id`, `point_count`, `category`, `count`, `radius`, `offset` and `extent`
+in pixels, and `iconSize` and `iconOffset` for a MapLibre symbol layer whose circle icon has a radius of `iconRadius`
+pixels (default 32).
+
 ### `latLngToCell(lat, lng, res)`, `cellToLatLng(cell)` and `cluster(cells, res)`
 
 `latLngToCell` returns the H3 cell that contains a point, as a hex string, like h3-js. `cellToLatLng` returns a cell's
@@ -299,6 +369,8 @@ of fewer points are faster: those of the 1% of points of magnitude 4 or more tak
 - views against brute force with `h3-js`, comparing every pair of clusters, for points and for cells, with each
   cluster's properties: 870 flat views and 800 globes, from zoom 0 to 21, over the poles, the antimeridian and a pentagon; and the globe angles against the
   renderers' formulas, for 1400 globe views;
+- packs: 4800 of 1 to 12 categories, whose circles do not overlap, have areas in proportion to their counts, and stay
+  inside their extent;
 - filters: after each of 32 changes of ranges, functions and two dimensions at once, 1100 views against brute force
   on the points kept, with their properties, leaves and members.
 

@@ -1,5 +1,5 @@
 // Type checks of index.d.ts: `npx tsc -p test`.
-import { cellToLatLng, cluster, ClusterIndex, latLngToCell, type GlobeClusters, type ViewClusters } from 'h3-cluster';
+import { cellToLatLng, cluster, ClusterIndex, latLngToCell, packCircles, packFeatures, type GlobeClusters, type ViewClusters } from 'h3-cluster';
 
 const cells = new BigUint64Array([0x85283473fffffffn]);
 const [lat, lng]: [number, number] = cellToLatLng('85283473fffffff');
@@ -92,3 +92,14 @@ weighted.leaves(cell, 0);
 void sum;
 void n;
 void ids;
+
+// Packs of categories.
+const pack = packCircles([10, 0, 3], { minRadius: 2, size: (n) => 4 * Math.sqrt(n) });
+pack.extent satisfies number;
+pack.x satisfies Float64Array;
+const byCategory = ClusterIndex.fromLatLngs([48.85, 2.35], { map: () => ({ cats: [1, 0] }), reduce: (acc, p) => void acc.cats.forEach((_, c) => (acc.cats[c] += p.cats[c])) });
+const flatView = byCategory.clusterView([-10, 45, 10, 50], 6);
+const dots = packFeatures(flatView, (i) => flatView.properties[i].cats, { iconRadius: 16 });
+dots[0].properties.iconOffset satisfies [number, number];
+// @ts-expect-error: counts come from a function of the cluster
+packFeatures(flatView, [1, 2]);

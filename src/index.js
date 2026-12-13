@@ -10,6 +10,7 @@
 import { decode, each, encode, HI, LO, parse, readCell, unitVector } from './cells.js';
 
 export { cellToLatLng, cluster, latLngToCell } from './cells.js';
+export { packCircles, packFeatures } from './pack.js';
 
 const EARTH_RADIUS_KM = 6371.007180918475;
 /** Average hexagon edge per resolution, in km (h3o). */

@@ -165,6 +165,65 @@ export function cellToLatLng(cell: string | bigint): [lat: number, lng: number];
  */
 export function cluster(cells: Cells, res: number): Clusters;
 
+export interface PackOptions {
+  /** Radius in pixels of a circle of all the points of a cluster (default 8 + 6 log10(total)). */
+  size?: (total: number) => number;
+  /** Smallest circle, in pixels (default 2.5). */
+  minRadius?: number;
+}
+
+/** Circles of the categories of one cluster, by category: 0 for those without points. */
+export interface Pack {
+  /** Position of each circle from the cluster's center, in pixels, y down. */
+  x: Float64Array;
+  y: Float64Array;
+  /** Radius of each circle, in pixels. */
+  r: Float64Array;
+  /** Radius of a circle around them all, in pixels. */
+  extent: number;
+}
+
+/**
+ * Packs one circle per category of a cluster, its area in proportion to its
+ * count: a fixed layout, without search. Large categories go around a ring
+ * in their order, from the top, clockwise, with the largest in the middle
+ * if that is smaller; small ones fill the gaps.
+ */
+export function packCircles(counts: ArrayLike<number>, options?: PackOptions): Pack;
+
+/** A circle of a category of a cluster, at the cluster's center. */
+export interface PackFeature {
+  type: 'Feature';
+  properties: {
+    /** Position of the cluster in its result. */
+    cluster_id: number;
+    point_count: number;
+    /** Index of the category in the counts. */
+    category: number;
+    count: number;
+    /** Radius and offset from the cluster's center, in pixels. */
+    radius: number;
+    offset: [x: number, y: number];
+    /** Radius of the whole pack, in pixels. */
+    extent: number;
+    /** For a MapLibre symbol layer with a circle icon of `iconRadius` pixels: `icon-size` and `icon-offset`. */
+    iconSize: number;
+    iconOffset: [x: number, y: number];
+  };
+  geometry: { type: 'Point'; coordinates: [lng: number, lat: number] };
+}
+
+/**
+ * The clusters of a view as GeoJSON points, one per category of each
+ * cluster, packed by `packCircles`. `counts(i)` gives the counts by
+ * category of cluster `i`, usually from its properties.
+ */
+export function packFeatures(
+  clusters: Clusters,
+  counts: (i: number) => ArrayLike<number>,
+  options?: PackOptions & { iconRadius?: number },
+): PackFeature[];
+
 /**
  * H3 cells or points, sorted once, to be clustered for any map view. `P`:
  * the properties of each cluster, if there are any.

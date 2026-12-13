@@ -373,6 +373,62 @@ for (const [fine, kind] of [[15, 'cells'], [8, 'cells'], [0, 'cells'], [15, 'poi
 }
 assert.ok(stats.merges > 0 && stats.globeMerges > 0 && stats.alone > 0);
 
+// Dimensions: after each change of filters, views match brute force on the
+// points or cells kept, with their positions in the whole input.
+const filterStats = { changes: 0, views: 0, kept: 0 };
+const magnitude = Array.from({ length: N }, () => Math.round(rnd() * 900) / 100);
+const kind = Array.from({ length: N }, (_, i) => (weight(i) % 3 === 0 ? 'b' : 'a'));
+for (const [fine, type, minPoints] of [[15, 'cells', 2], [8, 'cells', 4], [15, 'points', 2], [6, 'points', 4]]) {
+  const cells = Array.from({ length: N }, (_, i) => h3.latLngToCell(coords[2 * i], coords[2 * i + 1], fine));
+  const options = { ...properties, minPoints };
+  const index = type === 'cells' ? new ClusterIndex(cells, options) : ClusterIndex.fromLatLngs(coords, { res: fine, ...options });
+  const lats = type === 'cells' ? cells.map((c) => cellToLatLng(c)[0]) : cells.map((_, i) => coords[2 * i]);
+  const vectors = type === 'cells'
+    ? cells.map((c) => toVec(...cellToLatLng(c)))
+    : cells.map((_, i) => toVec(coords[2 * i], coords[2 * i + 1]));
+  const mag = index.dimension((i) => magnitude[i]);
+  const cat = index.dimension((i) => kind[i]);
+  const filters = { mag: () => true, cat: () => true };
+  const steps = [
+    () => { mag.filterRange(3, Infinity); filters.mag = (i) => magnitude[i] >= 3; },
+    () => { mag.filterRange(4.5, 8); filters.mag = (i) => magnitude[i] >= 4.5 && magnitude[i] < 8; },
+    () => { mag.filterRange(2, 6); filters.mag = (i) => magnitude[i] >= 2 && magnitude[i] < 6; },
+    () => { cat.filterFunction((v) => v === 'a'); filters.cat = (i) => kind[i] === 'a'; },
+    () => { mag.filterFunction((v) => v < 1 || v > 8.5); filters.mag = (i) => magnitude[i] < 1 || magnitude[i] > 8.5; },
+    () => { mag.filterRange(8.9, 9); filters.mag = (i) => magnitude[i] >= 8.9 && magnitude[i] < 9; },
+    () => { mag.filterAll(); filters.mag = () => true; },
+    () => { cat.dispose(); filters.cat = () => true; },
+  ];
+  for (const [s, step] of steps.entries()) {
+    step();
+    filterStats.changes++;
+    const kept = cells.flatMap((_, i) => (filters.mag(i) && filters.cat(i) ? [i] : []));
+    filterStats.kept += kept.length;
+    const pick = (list) => kept.map((i) => list[i]);
+    const back = (ref) => ref.map((c) => ({ ...c, ids: c.ids.map((i) => kept[i]) }));
+    const sub = [pick(cells), pick(vectors), pick(lats)];
+    for (const [bounds, zoom] of views.filter((_, v) => (v + s) % 6 === 0)) {
+      const label = `${type} res ${fine}, filter step ${s}, view ${bounds} z${zoom}`;
+      const want = back(referenceView(sub[0], sub[1], sub[2], fine, bounds, zoom, 40, minPoints));
+      same(flat(index, bounds, zoom, 40), want, label, index);
+      filterStats.views++;
+    }
+    for (const [lat, lng, view, radius] of globes.filter((_, g) => (g + s) % 8 === 0)) {
+      const label = `${type} res ${fine}, filter step ${s}, globe ${lat},${lng} view ${view} radius ${radius}`;
+      const want = back(referenceGlobe(sub[0], sub[1], fine, lat, lng, view, radius, minPoints));
+      same(index.clusterGlobe(lat, lng, view, radius), want, label, index);
+      filterStats.views++;
+    }
+    // cluster(res): the kept inputs grouped by parent.
+    const res = Math.min(3, fine);
+    const groups = index.cluster(res);
+    const want = new Map();
+    for (const i of kept) want.set(h3.cellToParent(cells[i], res), (want.get(h3.cellToParent(cells[i], res)) ?? 0) + 1);
+    assert.deepEqual(new Map(Array.from(groups.cells, (c, m) => [hex(c), groups.counts[m]])), want, `${type} res ${fine}, filter step ${s}: cluster`);
+    groups.properties.forEach((p, m) => assert.equal(p.n, groups.counts[m], `${type} res ${fine}, filter step ${s}: cluster properties`));
+  }
+}
+
 // Errors and edge cases.
 const index = new ClusterIndex([h3.latLngToCell(0, 0, 9)]);
 const throws = (fn, re) => assert.throws(fn, (e) => re.test(String(e)));
@@ -418,6 +474,47 @@ throws(() => ClusterIndex.fromGeoJSON([], { minPoints: '3' }), /minPoints/);
   assert.deepEqual(Array.from(index.leaves(world, 0, 10, 5)), []);
   assert.deepEqual(Array.from(index.leaves(index.cluster(3), 0)), [0]);
 }
+{
+  // Dimensions: GeoJSON features, missing values, errors.
+  const point = (lng, lat, props) => ({ type: 'Feature', properties: props, geometry: { type: 'Point', coordinates: [lng, lat] } });
+  const quakes = [point(2, 48, { mag: 5 }), point(2.001, 48.001, { mag: 3 }), point(2.002, 48, { mag: NaN }), point(40, 10, { mag: 6 })];
+  const geo = ClusterIndex.fromGeoJSON(quakes, { map: (p) => ({ max: p.mag }), reduce: (acc, p) => void (acc.max = Math.max(acc.max, p.max)) });
+  const world = () => geo.clusterView([-180, -85, 180, 85], 3);
+  assert.deepEqual(Array.from(world().counts), [3, 1]);
+  const mag = geo.dimension((i) => quakes[i].properties.mag);
+  mag.filterRange(4, Infinity);
+  const kept = world();
+  assert.deepEqual(Array.from(kept.counts), [1, 1]);
+  const byMag = (a, b) => a.properties.mag - b.properties.mag;
+  assert.deepEqual(geo.features(kept).sort(byMag), [quakes[0], quakes[3]]);
+  assert.deepEqual(kept.properties.map((p) => p.max).sort(), [5, 6]);
+  mag.filterRange(0, 10); // the missing magnitude is left out
+  assert.deepEqual(Array.from(world().counts), [2, 1]);
+  assert.deepEqual(Array.from(geo.leaves(world(), 0, Infinity)).sort(), [0, 1]);
+  assert.deepEqual(Array.from(geo.members(world().cells[0])).sort(), [0, 1]);
+  mag.filterRange(7, 8);
+  assert.deepEqual(Array.from(world().counts), []);
+  assert.deepEqual(Array.from(geo.cluster(0).counts), []);
+  mag.filterAll();
+  assert.deepEqual(Array.from(world().counts), [3, 1]);
+  mag.filterFunction((v) => !(v >= 4));
+  assert.deepEqual(Array.from(world().counts), [2]);
+  assert.deepEqual(Array.from(geo.leaves(world(), 0)).sort(), [1, 2]); // a function sees missing values
+  mag.dispose();
+  mag.dispose();
+  assert.deepEqual(Array.from(world().counts), [3, 1]);
+  throws(() => mag.filterAll(), /disposed/);
+  throws(() => geo.dimension(), /function/);
+  const dims = Array.from({ length: 32 }, () => geo.dimension(() => 1));
+  throws(() => geo.dimension(() => 1), /at most 32/);
+  dims[5].dispose();
+  geo.dimension(() => 1).filterRange(2, 3);
+  assert.deepEqual(Array.from(world().counts), []);
+  throws(() => dims[0].filterRange(1), /lo and hi/);
+  throws(() => dims[0].filterFunction(1), /function/);
+  const none = new ClusterIndex([]).dimension(() => 1);
+  none.filterRange(0, 1).filterFunction(() => false).filterAll();
+}
 const empty = new ClusterIndex([], properties);
 assert.deepEqual(empty.clusterGlobe(0, 0, 180, 10).properties, []);
 assert.deepEqual(Array.from(empty.clusterView([-180, -90, 180, 90], 0).memberOffsets), [0]);
@@ -427,3 +524,4 @@ console.log(`clusterView matches brute force (${stats.views} views, ${stats.show
 console.log(`clusterGlobe matches brute force (${stats.globes} views, ${stats.globeShown} clusters, ${stats.globeMerges} merges).`);
 console.log(`minPoints matches brute force (${stats.minViews} views, ${stats.alone} points shown alone).`);
 console.log(`clusterGlobeView matches the renderers' globe sizes (${stats.globeViews} views).`);
+console.log(`dimensions match brute force (${filterStats.changes} filter changes, ${filterStats.views} views, ${filterStats.kept} inputs kept).`);

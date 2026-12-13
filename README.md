@@ -1,7 +1,7 @@
 # h3-cluster
 
 Cluster points or [H3](https://h3geo.org) cells for map markers, on flat maps and on globes, in plain JavaScript: no H3
-library, no WebAssembly, no dependencies, 13 KB gzipped.
+library, no WebAssembly, no dependencies, 16 KB gzipped.
 
 ```js
 import { ClusterIndex } from 'h3-cluster';
@@ -29,6 +29,8 @@ for (let i = 0; i < globe.counts.length; i++) {
 - **Points or H3 cells.** Points are indexed by their H3 cell. Data already indexed by DuckDB, BigQuery, PostGIS or an
   API needs no coordinates. Each cluster is an H3 cell, and lists the cells it merged: expand it, or get its points.
 - **Properties.** Sums, maxima or anything else of each cluster's points, with `map` and `reduce` like supercluster.
+- **Filters.** Ranges and functions of the points' values, like crossfilter: moving a slider updates the index in a
+  few milliseconds, without rebuilding it, and the clusters and their properties count only the points kept.
 - **Fast to build.** The points are sorted once: about 1 s for a million, 4 times faster than supercluster (0.5 s
   from cells).
 - **Stable.** Clusters are made of fixed H3 cells, and a margin around the view keeps those inside it from changing
@@ -95,6 +97,32 @@ const { counts, properties } = index.clusterView(bounds, zoom);
 256, 4096... points when it builds, so a cluster takes a few dozen `reduce` calls, however many points it has. `acc`
 always comes from a `map` call made for that cluster, so `reduce` can change anything in it, even arrays; `props`, which
 can be a block, must not be changed.
+
+## Filters
+
+`dimension(value)` filters the points or cells by a value, like a crossfilter dimension. Views, `cluster`, `leaves`,
+`members` and `features` then leave out what any dimension filters out, and each cluster's properties are those of the
+points kept:
+
+```js
+const quakes = await (await fetch('earthquakes.geojson')).json();
+const index = ClusterIndex.fromGeoJSON(quakes, {
+  map: (props) => ({ maxMag: props.mag }),
+  reduce: (acc, props) => { acc.maxMag = Math.max(acc.maxMag, props.maxMag); },
+});
+const mag = index.dimension((i) => quakes.features[i].properties.mag);
+const type = index.dimension((i) => quakes.features[i].properties.type);
+
+slider.oninput = () => {
+  mag.filterRange(Number(slider.value), Infinity); // magnitude 4.5 and more
+  update();                                        // a new view, as above
+};
+type.filterFunction((t) => t === 'earthquake');
+```
+
+`filterRange` changes only the points between the old and the new bounds: a slider step on 1M points takes a few
+milliseconds. `filterFunction` goes through every point. Results from before a change still work with `leaves` and
+`features`, which give the points kept now: take a new view after a change.
 
 ## API
 
@@ -180,6 +208,18 @@ properties and `cluster: true`, `cluster_id` (also their `id`: their position in
 feature with its coordinates and the feature's `id` and properties. From coordinates or cells, a single point's `id` is
 its position in the input, and its properties are its own (`{}` without `map` and `reduce`).
 
+### `index.dimension(value)`
+
+A filter on a value of each point or cell: `value(index)` gives that of the input at `index` (a feature's position, for
+`fromGeoJSON`), a number or anything compared with `<`. An index has at most 32 dimensions at a time. Each method
+returns the dimension:
+
+- `filterRange(lo, hi)`: keeps the values at least `lo` and less than `hi`, like crossfilter. Values `undefined`, `null`
+  or `NaN` are left out.
+- `filterFunction(fn)`: keeps the inputs for which `fn(value)` is truthy.
+- `filterAll()`: removes the filter.
+- `dispose()`: removes the filter and frees the dimension.
+
 ### `index.members(cell)`
 
 Positions, in the input, of the points or cells inside `cell` (a hex string or a bigint): a cluster's cell, or one of
@@ -206,6 +246,12 @@ parents, up to the base cell. Each point costs four `sin` and `cos`, then intege
 **The index.** Sorted by base cell and digits, the cells of any parent are next to each other: one range, found by
 binary search. Running totals of the centers give the sum of any range in constant time.
 
+**Filters.** The running totals are kept by blocks of 4096: from the start of each block, and of the blocks before
+it. A range is still a few subtractions, and points that a filter adds or removes only change their blocks, then one
+pass over the blocks: 250 for a million points. Properties are reduced by blocks too, of 16, 256, 4096...: only the
+blocks of the points that changed are reduced again. A range filter sorts its values once, then a change of its
+bounds finds the points between the old and new ones by binary search.
+
 **A view.** The index keeps the cells in and around the view, skipping the others by base cell and then by digit. It
 groups them by cells about one resolution smaller than the merge radius: on flat maps, finer towards the poles, where
 Mercator stretches the map. Then, from the largest to the smallest, each group absorbs those within the merge radius:
@@ -230,6 +276,11 @@ supercluster merges the clusters of every zoom when it builds, so its views only
 what it shows, a few thousand groups: a few milliseconds at most, once per map move. Properties add about 0.3 s to a
 build of 1M points, and up to about 1 ms to a view.
 
+Filters on 1M points (`npm run bench:filter`), with magnitudes like earthquakes', each step 10 times rarer: the first
+`filterRange` takes 0.15 s, as it sorts the values; then a step of 0.1 of the magnitude takes about 6 ms, 7 ms with
+properties, at most 20–40 ms for the steps that change a fifth of the points. `filterFunction` takes 30–60 ms. Views
+of fewer points are faster: those of the 1% of points of magnitude 4 or more take 0.4 to 3 ms instead of 4 to 7 ms.
+
 `cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
 `cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.9 µs per point, like `h3-js`.
 
@@ -247,7 +298,9 @@ build of 1M points, and up to about 1 ms to a view.
   against the same points as coordinates;
 - views against brute force with `h3-js`, comparing every pair of clusters, for points and for cells, with each
   cluster's properties: 870 flat views and 800 globes, from zoom 0 to 21, over the poles, the antimeridian and a pentagon; and the globe angles against the
-  renderers' formulas, for 1400 globe views.
+  renderers' formulas, for 1400 globe views;
+- filters: after each of 32 changes of ranges, functions and two dimensions at once, 1100 views against brute force
+  on the points kept, with their properties, leaves and members.
 
 ## License
 

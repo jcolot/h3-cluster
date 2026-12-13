@@ -128,6 +128,27 @@ export interface LeafFeature {
   geometry: { type: 'Point'; coordinates: ArrayLike<number> };
 }
 
+/**
+ * A filter on one value of the points or cells, like a crossfilter
+ * dimension. Views show the inputs that every dimension of the index keeps.
+ * Each method returns the dimension.
+ */
+export interface Dimension<V = unknown> {
+  /**
+   * Keeps the inputs whose value is at least `lo` and less than `hi`, like
+   * crossfilter: `filterRange(4.5, Infinity)` for 4.5 and more. Inputs
+   * without a value (undefined, null or NaN) are left out. Moving the bounds
+   * changes only the inputs between the old and new ones.
+   */
+  filterRange(lo: V, hi: V): this;
+  /** Keeps the inputs for which `fn(value)` is truthy: a pass over every input. */
+  filterFunction(fn: (value: V) => unknown): this;
+  /** Removes this dimension's filter. */
+  filterAll(): this;
+  /** Removes the filter, and frees the dimension: an index has at most 32 of them. */
+  dispose(): void;
+}
+
 /** Results with the properties of each cluster, if the index has them. */
 export type WithProperties<T, P> = [P] extends [undefined] ? T : T & { properties: P[] };
 
@@ -201,7 +222,16 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    */
   features(clusters: Clusters): Array<ClusterFeature<P> | LeafFeature>;
 
-  /** Number of cells. */
+  /**
+   * A filter on a value of each point or cell, like a crossfilter dimension:
+   * `value(index)` gives that of the input at `index`, a number or anything
+   * compared with `<`. Views, `cluster`, `leaves`, `members` and `features`
+   * then leave out the inputs that any dimension filters out, with their
+   * properties. At most 32 dimensions at a time.
+   */
+  dimension<V>(value: (index: number) => V): Dimension<V>;
+
+  /** Number of cells, filtered or not. */
   readonly length: number;
   /** Finest resolution that can be clustered: the coarsest of the cells'. */
   readonly resolution: number;

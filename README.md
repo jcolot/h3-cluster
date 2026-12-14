@@ -35,7 +35,7 @@ for (let i = 0; i < globe.counts.length; i++) {
   `radius / separation`, so Martinique stays apart from France while groups that almost overlap still merge.
   supercluster counts categories with `map` and `reduce` but merges them all. Keeping them apart there takes one index
   per category, with no setting in between.
-- **Fast to build.** The points are sorted once: about 0.7 s for a million, 5 times faster than supercluster (0.5 s
+- **Fast to build.** The points are sorted once: about 0.5 s for a million, 8 times faster than supercluster (0.3 s
   from cells).
 - **Stable.** Clusters are made of fixed H3 cells, and a margin around the view keeps those inside it from changing
   when the map moves. They change smoothly with fractional zooms, and keep merging at any zoom.
@@ -379,9 +379,9 @@ Node 22 on an Apple M1 Pro (`npm run bench`). PointIndex is the same algorithm, 
 
 | | h3-cluster | h3o-wasm PointIndex | supercluster |
 | --- | --- | --- | --- |
-| Build, from points | 0.7 s | 0.72 s | 4.3 s |
-| Build, from res-15 cells | 0.5 s | | |
-| Build, from GeoJSON, with a sum and a maximum | 1.0 s | | 5.0 s |
+| Build, from points | 0.5 s | 0.72 s | 4.3 s |
+| Build, from res-15 cells | 0.3 s | | |
+| Build, from GeoJSON, with a sum and a maximum | 0.8 s | | 5.0 s |
 | Flat view, MapLibre zoom 3–15 | 0.31–3.7 ms | 0.34–3.6 ms | 0.01–0.15 ms |
 | Globe view, zoom 0–16 | 0.17–8.8 ms | similar | no globe |
 
@@ -398,9 +398,9 @@ Groups on 1M points in 200 groups (`npm run bench:group`): the same build time, 
 without groups, whatever the separation.
 
 `cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
-`cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes 0.6 µs per point at res 5 and 0.8 µs at res 15, 1.15
-to 1.4 times faster than `h3-js`; most of it is the hex string, and the index, which keeps cells as numbers, encodes
-points in 0.3 to 0.5 µs.
+`cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.6 µs per point, 1.2 times faster than
+`h3-js` at res 5 and 2 times at res 15; half of it is the hex string, and the index, which keeps cells as numbers,
+encodes points in 0.25 to 0.3 µs.
 
 ## Accuracy
 

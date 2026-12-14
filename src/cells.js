@@ -433,10 +433,10 @@ function hex2dToIjk(x, y) {
 // j - k, one resolution finer is a linear map D of determinant 7, and the
 // parent rounds D⁻¹: so the digit of a position depends only on it modulo the
 // lattice D Z², and its parent is D⁻¹ of the position minus the digit's offset.
-// Two steps finer, one counterclockwise and one clockwise, is 7 times a
-// rotation, whose lattice D D Z² is 7 Z². So 4 digits depend only on a and b
-// modulo 49, and the position 4 resolutions coarser is exact integer
-// arithmetic. Fewer digits, at the coarsest resolutions, read the same tables.
+// Two steps finer, one counterclockwise and one clockwise, are exactly 7 I:
+// (2a + b, 3b - a) and (3a - b, a + 2b) multiply to 7 I in either order. So 4
+// digits depend only on a and b modulo 49, and the position 4 resolutions
+// coarser is an exact division by 49 (2 digits: by 7). Fewer digits, at the coarsest resolutions, read the same tables.
 
 /**
  * STEPS[3 * (2401 * s + 49 * (a mod 49) + (b mod 49))], for steps from a

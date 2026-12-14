@@ -30,6 +30,7 @@
   .choice > span { width: 66px; flex: none; }
   .choice label { white-space: nowrap; }
   .choice select { font: inherit; }
+  input:disabled { opacity: 0.4; }
   #timings { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #9aa3ad; margin: 0; white-space: pre; }
   footer { margin-top: 12px; font-size: 11px; color: #9aa3ad; }
   .maplibregl-popup-content {
@@ -91,13 +92,19 @@
   </div>
   <div class="row"><span>Merge radius</span><span class="value" id="radius-value">60 px</span></div>
   <input type="range" id="radius" min="20" max="140" step="5" value="60">
+  <div class="choice">
+    <span>Countries</span>
+    <label><input type="checkbox" id="grouped"> cluster each on its own</label>
+  </div>
+  <div class="row"><span>Across borders</span><span class="value" id="separation-value">never</span></div>
+  <input type="range" id="separation" min="1" max="11" step="0.5" value="11" disabled>
 
   <h2>Timings</h2>
   <p id="timings">–</p>
 
   <footer>
     Data: <a href="https://datasets.wri.org/dataset/globalpowerplantdatabase">WRI Global Power Plant Database</a>
-    v1.3 (CC BY 4.0). Hover a cluster for its fuels, click it for its largest plants; hover a scattered plant for its
+    v1.3 (CC BY 4.0). Hover a cluster for its fuels (and countries), click it for its largest plants; hover a scattered plant for its
     name.
   </footer>
 </aside>
@@ -364,8 +371,7 @@ function glyphFeatures(view, counts, kind, size) {
 // ----------------------------------------------------------------- index
 
 const plants = await load();
-let t0 = performance.now();
-const index = ClusterIndex.fromLatLngs(plants.coords, {
+const aggregate = {
   map: (i) => {
     const n = [0, 0, 0, 0, 0, 0, 0, 0];
     const mw = [0, 0, 0, 0, 0, 0, 0, 0];
@@ -379,11 +385,24 @@ const index = ClusterIndex.fromLatLngs(plants.coords, {
       acc.mw[c] += p.mw[c];
     }
   },
-});
-const buildMs = performance.now() - t0;
-const fuelDim = index.dimension((i) => plants.fuel[i]);
-const capacityDim = index.dimension((i) => plants.mw[i]);
-const yearDim = index.dimension((i) => plants.year[i]);
+};
+// The index, with or without a group per country: built again when that
+// changes, with its dimensions.
+let index;
+let fuelDim;
+let capacityDim;
+let yearDim;
+let buildMs = 0;
+function build(grouped) {
+  const t0 = performance.now();
+  const options = grouped ? { ...aggregate, group: (i) => plants.country[i] } : aggregate;
+  index = ClusterIndex.fromLatLngs(plants.coords, options);
+  buildMs = performance.now() - t0;
+  fuelDim = index.dimension((i) => plants.fuel[i]);
+  capacityDim = index.dimension((i) => plants.mw[i]);
+  yearDim = index.dimension((i) => plants.year[i]);
+}
+build(false);
 
 // ---------------------------------------------------------------- panel
 
@@ -420,8 +439,26 @@ $('fuels').addEventListener('change', (e) => {
 });
 $('capacity').addEventListener('input', filter);
 $('year').addEventListener('input', filter);
+/** Separation between countries: 1 to 10, or never across borders. */
+const separation = () => (Number($('separation').value) > 10 ? Infinity : Number($('separation').value));
+$('grouped').addEventListener('change', () => {
+  $('separation').disabled = !$('grouped').checked;
+  build($('grouped').checked);
+  filter();
+});
+function separationText() {
+  const s = separation();
+  $('separation-value').textContent = s === Infinity
+    ? 'never'
+    : s === 1 ? 'like within' : `within ${Math.round(Number($('radius').value) / s)} px (÷ ${s})`;
+}
+$('separation').addEventListener('input', () => {
+  separationText();
+  update();
+});
 $('radius').addEventListener('input', () => {
   $('radius-value').textContent = `${$('radius').value} px`;
+  separationText();
   update();
 });
 for (const input of document.querySelectorAll('input[name=size]')) input.addEventListener('change', update);
@@ -442,9 +479,9 @@ function update() {
   if (map.getProjection()?.type === 'globe') {
     const { lat, lng } = map.getCenter();
     const { clientWidth: width, clientHeight: height } = map.getContainer();
-    view = index.clusterGlobeView({ lat, lng, zoom: map.getZoom(), width, height, radius, renderer: 'maplibre' });
+    view = index.clusterGlobeView({ lat, lng, zoom: map.getZoom(), width, height, radius, renderer: 'maplibre', separation: separation() });
   } else {
-    view = index.clusterView(map.getBounds().toArray(), map.getZoom(), radius);
+    view = index.clusterView(map.getBounds().toArray(), map.getZoom(), radius, { separation: separation() });
   }
   const t1 = performance.now();
   const byMW = document.querySelector('input[name=size]:checked').value === 'mw';
@@ -513,6 +550,15 @@ update();
 
 const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, maxWidth: '320px' });
 const at = (i) => [view.centers[2 * i + 1], view.centers[2 * i]];
+/** With countries, those of cluster `i`: its own, then the others it took across borders. */
+function countries(i) {
+  if (!view.groups) return '';
+  const own = view.groups[i];
+  const others = new Set(view.memberGroups.slice(view.memberOffsets[i], view.memberOffsets[i + 1]));
+  others.delete(own);
+  const more = others.size ? ` + ${others.size} other${others.size > 1 ? 's' : ''}` : '';
+  return `<div>${escape(own)}${more}</div>`;
+}
 
 map.on('mousemove', 'dots', (e) => {
   map.getCanvas().style.cursor = 'pointer';
@@ -522,6 +568,7 @@ map.on('mousemove', 'dots', (e) => {
   const totalMW = mw.reduce((a, b) => a + b, 0);
   popup.setLngLat(at(i)).setHTML(`<div class="popup">
     <div class="head">${fmt.format(view.counts[i])} plant${view.counts[i] > 1 ? 's' : ''} · ${mwText(totalMW)}</div>
+    ${countries(i)}
     <table>${rows.map(([c, fuel]) => `<tr>
       <td><span class="swatch" style="background:${COLORS[c]}"></span>${fuel}</td>
       <td class="num">${fmt.format(n[c])}</td><td class="num">${mwText(mw[c])}</td></tr>`).join('')}</table>

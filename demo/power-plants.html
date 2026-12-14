@@ -25,7 +25,9 @@
   input[type='range'] { width: 100%; margin: 2px 0 0; }
   .row { display: flex; justify-content: space-between; }
   .value { font-variant-numeric: tabular-nums; color: #59636e; }
-  .choice { display: flex; gap: 12px; }
+  .choice { display: flex; gap: 7px; margin: 3px 0; }
+  .choice > span { width: 66px; flex: none; }
+  .choice label { white-space: nowrap; }
   #timings { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #59636e; margin: 0; white-space: pre; }
   footer { margin-top: 12px; font-size: 11px; color: #59636e; }
   .maplibregl-popup-content { font: 12px/1.4 system-ui, sans-serif; padding: 8px 10px; }
@@ -52,7 +54,13 @@
 
   <h2>Display</h2>
   <div class="choice">
-    <span>Dots sized by</span>
+    <span>Show as</span>
+    <label><input type="radio" name="glyph" value="dots" checked> dots</label>
+    <label><input type="radio" name="glyph" value="donut"> donuts</label>
+    <label><input type="radio" name="glyph" value="bars"> bars</label>
+  </div>
+  <div class="choice">
+    <span>Sized by</span>
     <label><input type="radio" name="size" value="plants" checked> plants</label>
     <label><input type="radio" name="size" value="mw"> MW</label>
   </div>
@@ -197,7 +205,7 @@ map.addLayer({
   type: 'symbol',
   source: 'dots',
   layout: {
-    'icon-image': ['concat', 'dot-', ['to-string', ['get', 'category']]],
+    'icon-image': ['get', 'glyph'],
     'icon-size': ['get', 'iconSize'],
     'icon-offset': ['get', 'iconOffset'],
     'icon-allow-overlap': true,
@@ -206,6 +214,110 @@ map.addLayer({
     'symbol-sort-key': ['-', ['get', 'radius']],
   },
 });
+
+// ---------------------------------------------------------------- glyphs
+
+// Donuts and bar charts are images, drawn the first time a cluster needs
+// one. Their names hold what they show, rounded: "donut:radius:units" with
+// 60 units around the ring, "bars:height:heights" in pixels. Clusters with
+// about the same mix share an image.
+const DPR = Math.min(window.devicePixelRatio || 1, 3);
+const BAR = 4; // width of a bar, in CSS pixels; 1 between bars
+let images = 0;
+
+/** Rounds `values` (of total `total`) to `steps` parts, at least 1 for each value above 0. */
+function parts(values, total, steps) {
+  const out = Array.from(values, (v) => (v > 0 ? Math.max(1, Math.round((v / total) * steps)) : 0));
+  const largest = out.indexOf(Math.max(...out));
+  out[largest] += steps - out.reduce((a, b) => a + b, 0);
+  return out;
+}
+
+function canvas(width, height) {
+  const element = Object.assign(document.createElement('canvas'), { width: Math.ceil(width * DPR), height: Math.ceil(height * DPR) });
+  const context = element.getContext('2d');
+  context.scale(DPR, DPR);
+  return context;
+}
+
+/** A ring of `radius`, its arcs `units` of 60, clockwise from the top, in the fuels' order. */
+function drawDonut(radius, units) {
+  const size = 2 * radius + 2;
+  const context = canvas(size, size);
+  const [c, inner] = [size / 2, radius * 0.55];
+  let angle = -Math.PI / 2;
+  units.forEach((u, f) => {
+    if (u === 0) return;
+    const end = angle + (u / 60) * 2 * Math.PI;
+    context.beginPath();
+    context.arc(c, c, radius, angle, end);
+    context.arc(c, c, inner, end, angle, true);
+    context.closePath();
+    context.fillStyle = COLORS[f];
+    context.fill();
+    context.lineWidth = 1;
+    context.strokeStyle = 'white';
+    context.stroke();
+    angle = end;
+  });
+  return context.getImageData(0, 0, context.canvas.width, context.canvas.height);
+}
+
+/** One bar per fuel, always in the same place, of `heights` pixels out of `height`: the largest fuel fills it. */
+function drawBars(height, heights) {
+  const pad = 2;
+  const [width, total] = [FUELS.length * (BAR + 1) - 1 + 2 * pad, height + 2 * pad];
+  const context = canvas(width, total);
+  context.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  context.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+  context.lineWidth = 0.5;
+  context.beginPath();
+  context.roundRect(0.25, 0.25, width - 0.5, total - 0.5, 2);
+  context.fill();
+  context.stroke();
+  heights.forEach((h, f) => {
+    const x = pad + f * (BAR + 1);
+    context.fillStyle = h > 0 ? COLORS[f] : '#d8dbe0';
+    // A fuel the cluster does not have: a tick on the baseline.
+    context.fillRect(x, pad + height - Math.max(h, 0.75), BAR, Math.max(h, 0.75));
+  });
+  return context.getImageData(0, 0, context.canvas.width, context.canvas.height);
+}
+
+map.on('styleimagemissing', (e) => {
+  const [kind, size, list] = e.id.split(':');
+  if (kind !== 'donut' && kind !== 'bars') return;
+  const values = list.split(',').map(Number);
+  map.addImage(e.id, kind === 'donut' ? drawDonut(Number(size), values) : drawBars(Number(size), values), { pixelRatio: DPR });
+  images++;
+});
+
+/** One feature per cluster, its donut or bar chart. */
+function glyphFeatures(view, counts, kind, size) {
+  const out = [];
+  for (let i = 0; i < view.counts.length; i++) {
+    const values = counts(i);
+    let total = 0;
+    for (const v of values) total += v;
+    if (!(total > 0)) continue;
+    const whole = size(total);
+    let glyph;
+    if (kind === 'donut') glyph = `donut:${Math.round(whole)}:${parts(values, total, 60).join(',')}`;
+    else {
+      // The frame is taller for larger clusters; the largest fuel fills it,
+      // the others in proportion.
+      const height = Math.round(1.2 * whole);
+      const largest = Math.max(...values);
+      glyph = `bars:${height}:${Array.from(values, (v) => (v > 0 ? Math.max(1, Math.round((v / largest) * height)) : 0)).join(',')}`;
+    }
+    out.push({
+      type: 'Feature',
+      properties: { cluster_id: i, glyph, iconSize: 1, iconOffset: [0, 0], radius: whole },
+      geometry: { type: 'Point', coordinates: [view.centers[2 * i + 1], view.centers[2 * i]] },
+    });
+  }
+  return out;
+}
 
 // ----------------------------------------------------------------- index
 
@@ -267,7 +379,7 @@ $('radius').addEventListener('input', () => {
   $('radius-value').textContent = `${$('radius').value} px`;
   update();
 });
-for (const input of document.querySelectorAll('input[name=size]')) input.addEventListener('change', update);
+for (const input of document.querySelectorAll('input[name=size], input[name=glyph]')) input.addEventListener('change', update);
 for (const input of document.querySelectorAll('input[name=projection]')) {
   input.addEventListener('change', () => {
     map.setProjection({ type: input.value });
@@ -290,11 +402,16 @@ function update() {
   }
   const t1 = performance.now();
   const byMW = document.querySelector('input[name=size]:checked').value === 'mw';
-  const dots = packFeatures(view, (i) => (byMW ? view.properties[i].mw : view.properties[i].n), {
-    iconRadius: ICON,
-    // 5 px for 10 MW, 13 px for 1 GW, 26 px for 700 GW.
-    size: byMW ? (total) => 4 + 4.5 * Math.log10(1 + total / 10) : undefined,
-  });
+  const kind = document.querySelector('input[name=glyph]:checked').value;
+  const counts = (i) => (byMW ? view.properties[i].mw : view.properties[i].n);
+  // The radius of a whole cluster: 8 px for 1 plant, 20 px for 100; 5 px
+  // for 10 MW, 13 px for 1 GW, 26 px for 700 GW.
+  const size = byMW ? (total) => 4 + 4.5 * Math.log10(1 + total / 10) : (total) => 8 + 6 * Math.log10(total);
+  let dots;
+  if (kind === 'dots') {
+    dots = packFeatures(view, counts, { iconRadius: ICON, size });
+    for (const dot of dots) dot.properties.glyph = `dot-${dot.properties.category}`;
+  } else dots = glyphFeatures(view, counts, kind, size);
   const t2 = performance.now();
   map.getSource('dots').setData({ type: 'FeatureCollection', features: dots });
   const t3 = performance.now();
@@ -311,7 +428,8 @@ function update() {
     `build index  ${ms(buildMs)}`,
     `last filter  ${ms(filterMs)}`,
     `view         ${ms(t1 - t0)}`,
-    `pack ${String(dots.length).padStart(5)} dots ${ms(t2 - t1).trimStart()}`,
+    `${kind.padEnd(5)} ${String(dots.length).padStart(5)} icons ${ms(t2 - t1).trimStart()}`,
+    `images drawn ${String(images).padStart(6)}`,
     `setData      ${ms(t3 - t2)}`,
   ].join('\n');
 }

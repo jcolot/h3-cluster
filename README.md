@@ -343,8 +343,8 @@ once at a coarse resolution.
 **Cell centers.** Each cell is decoded from its bits, like H3 does: from its base cell, each digit moves it on a face of
 an icosahedron, with the pentagon rotations and the moves to the next face. On a face, H3's projection (gnomonic) maps
 the cell to a point of the face's tangent plane, linearly. The center is that point, normalized: a unit vector, without
-trigonometry. Close to the poles, this is more precise than H3's own `cellToLatLng` (to 1e-9 radians, about 8 mm), whose
-latitude comes from an `asin` close to 1.
+trigonometry. Latitude comes from `atan2(z, hypot(x, y))`, precise close to the poles, like H3 since 4.6.0; `h3-js`
+4.5.0 takes it from an `asin` close to 1, and differs there by up to 1e-9 radians, about 8 mm.
 
 **Points to cells.** The reverse: the point goes to the nearest face, then to the face's tangent plane in the same
 direction, and to the hex grid of the resolution there. The digits come from the hex's position in each of its

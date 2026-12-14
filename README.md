@@ -31,6 +31,10 @@ for (let i = 0; i < globe.counts.length; i++) {
 - **Properties.** Sums, maxima or anything else of each cluster's points, with `map` and `reduce` like supercluster.
 - **Filters.** Ranges and functions of the points' values, like crossfilter: moving a slider updates the index in a
   few milliseconds, without rebuilding it, and the clusters and their properties count only the points kept.
+- **Groups.** Countries, categories or any other key, clustered in one index: groups merge only within
+  `radius / separation`, so Martinique stays apart from France while groups that almost overlap still merge.
+  supercluster counts categories with `map` and `reduce` but merges them all. Keeping them apart there takes one index
+  per category, with no setting in between.
 - **Fast to build.** The points are sorted once: about 1 s for a million, 4 times faster than supercluster (0.5 s
   from cells).
 - **Stable.** Clusters are made of fixed H3 cells, and a margin around the view keeps those inside it from changing

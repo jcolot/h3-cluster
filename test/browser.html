@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>h3-cluster: tests in the browser</title>
+<!--
+  The Node tests, run in the browser: `npm run demo`, then
+  http://localhost:8080/test/browser.html. Pick files with ?only=views,pack.
+  `node:assert/strict` is test/assert.js, `h3-js` its browser build.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "node:assert/strict": "/test/assert.js",
+    "h3-js": "/node_modules/h3-js/dist/browser/h3-js.es.js"
+  }
+}
+</script>
+<style>
+  :root { color-scheme: dark; font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; background: #0c0c0c; color: #e6e8eb; }
+  body { max-width: 980px; margin: 32px auto; padding: 0 20px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  #env { color: #9aa3ad; margin: 0 0 20px; }
+  section { border: 1px solid #2a2e34; border-radius: 8px; padding: 12px 16px; margin: 0 0 12px; background: #16181c; }
+  h2 { font-size: 15px; margin: 0 0 8px; display: flex; gap: 10px; align-items: baseline; }
+  .state { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: #2a2e34; color: #9aa3ad; }
+  .pass .state { background: #173d27; color: #6fdc96; }
+  .fail .state { background: #4a1c1c; color: #ff8a80; }
+  .running .state { background: #3a3215; color: #f2c12e; }
+  .time { margin-left: auto; color: #9aa3ad; font-size: 12px; font-variant-numeric: tabular-nums; }
+  pre { margin: 0; white-space: pre-wrap; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: #c5cbd3; }
+  pre .error { color: #ff8a80; }
+  #summary { font-size: 16px; font-weight: 600; margin: 16px 0; }
+</style>
+</head>
+<body>
+<h1>h3-cluster tests, in the browser</h1>
+<p id="env"></p>
+<div id="files"></div>
+<p id="summary">Running…</p>
+<script type="module">
+const FILES = ['cells', 'pack', 'views'];
+const only = new URLSearchParams(location.search).get('only')?.split(',');
+const files = only ? FILES.filter((f) => only.includes(f)) : FILES;
+document.getElementById('env').textContent = navigator.userAgent;
+
+// Each file's console.log goes to its own section, as well as to the console.
+let out = null;
+const log = console.log.bind(console);
+console.log = (...args) => {
+  log(...args);
+  if (out) out.append(`${args.join(' ')}\n`);
+};
+
+const results = [];
+for (const name of files) {
+  const section = document.createElement('section');
+  section.className = 'running';
+  section.innerHTML = `<h2>test/${name}.mjs <span class="state">running</span><span class="time"></span></h2><pre></pre>`;
+  document.getElementById('files').append(section);
+  out = section.querySelector('pre');
+  // Let the page draw before a file blocks it.
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  const t0 = performance.now();
+  let ok = true;
+  try {
+    await import(`./${name}.mjs`);
+  } catch (e) {
+    ok = false;
+    const line = document.createElement('span');
+    line.className = 'error';
+    line.textContent = `${e.name}: ${e.message}\n${e.stack ?? ''}`;
+    out.append(line);
+    console.error(e);
+  }
+  const seconds = (performance.now() - t0) / 1000;
+  section.className = ok ? 'pass' : 'fail';
+  section.querySelector('.state').textContent = ok ? 'passed' : 'failed';
+  section.querySelector('.time').textContent = `${seconds.toFixed(1)} s`;
+  results.push(ok);
+}
+out = null;
+const failed = results.filter((ok) => !ok).length;
+const summary = document.getElementById('summary');
+summary.textContent = failed ? `${failed} of ${results.length} files failed` : `All ${results.length} files passed`;
+summary.style.color = failed ? '#ff8a80' : '#6fdc96';
+document.title = `${failed ? '✗' : '✓'} h3-cluster tests`;
+</script>
+</body>
+</html>

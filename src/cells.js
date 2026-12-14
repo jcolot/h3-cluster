@@ -429,6 +429,78 @@ function hex2dToIjk(x, y) {
   normalize();
 }
 
+// Digits of a position in closed form, up to 4 at a time. In a, b = i - k,
+// j - k, one resolution finer is a linear map D of determinant 7, and the
+// parent rounds D⁻¹: so the digit of a position depends only on it modulo the
+// lattice D Z², and its parent is D⁻¹ of the position minus the digit's offset.
+// Two steps finer, one counterclockwise and one clockwise, is 7 times a
+// rotation, whose lattice D D Z² is 7 Z². So 4 digits depend only on a and b
+// modulo 49, and the position 4 resolutions coarser is exact integer
+// arithmetic. Fewer digits, at the coarsest resolutions, read the same tables.
+
+/**
+ * STEPS[3 * (2401 * s + 49 * (a mod 49) + (b mod 49))], for steps from a
+ * resolution of parity p (1 for odd, counterclockwise) down n digits, s =
+ * 4p + n - 1: the n digits (the finest in the low bits), and the a, b offset
+ * they add. STEP_INV[5 * s]: the inverse of the n steps' linear map, as an
+ * integer matrix and its determinant (7ⁿ). Built for each s when first used.
+ */
+const STEPS = new Int32Array(8 * 2401 * 3);
+const STEP_INV = new Float64Array(8 * 5);
+const STEP_BUILT = new Uint8Array(8);
+function buildStep(s) {
+  STEP_BUILT[s] = 1;
+  const odd = s >= 4;
+  const n = (s & 3) + 1;
+  // The n steps' map, on the a, b axes.
+  const down = (x, y) => {
+    i = x;
+    j = y;
+    k = 0;
+    normalize();
+    for (let t = n - 1; t >= 0; t--) downAperture7((t & 1) === 0 ? odd : !odd);
+    return [i - k, j - k];
+  };
+  const [m00, m10] = down(1, 0);
+  const [m01, m11] = down(0, 1);
+  const det = m00 * m11 - m01 * m10;
+  STEP_INV.set([m11, -m01, -m10, m00, det], 5 * s);
+  for (let x = 0; x < 49; x++) {
+    for (let y = 0; y < 49; y++) {
+      i = x;
+      j = y;
+      k = 0;
+      normalize();
+      let packed = 0;
+      for (let t = 0; t < n; t++) {
+        const ccw = (t & 1) === 0 ? odd : !odd;
+        const ci = i;
+        const cj = j;
+        const ck = k;
+        upAperture7(ccw);
+        const pi = i;
+        const pj = j;
+        const pk = k;
+        downAperture7(ccw);
+        const di = ci - i;
+        const dj = cj - j;
+        const dk = ck - k;
+        const min = Math.min(di, dj, dk);
+        packed |= (4 * (di - min) + 2 * (dj - min) + (dk - min)) << (3 * t);
+        i = pi;
+        j = pj;
+        k = pk;
+      }
+      // The parent, n resolutions coarser, at the finest: the offset is the rest.
+      const [pa, pb] = [i - k, j - k];
+      const e = 3 * (2401 * s + 49 * x + y);
+      STEPS[e] = packed;
+      STEPS[e + 1] = x - (m00 * pa + m01 * pb);
+      STEPS[e + 2] = y - (m10 * pa + m11 * pb);
+    }
+  }
+}
+
 /** The first digit that is not 0, or 0. */
 function firstDigit(res) {
   for (let r = 1; r <= res; r++) if (digits[r]) return digits[r];
@@ -467,32 +539,35 @@ export function encode(x, y, z, res) {
   const s = UNPLANE[2 * res + 1];
   hex2dToIjk(c * u + s * v, c * v - s * u);
 
-  // Digits, from the finest: the position of each cell in its parent.
-  for (let r = res; r >= 1; r--) {
-    const ci = i;
-    const cj = j;
-    const ck = k;
-    const ccw = r % 2 === 1;
-    upAperture7(ccw);
-    const pi = i;
-    const pj = j;
-    const pk = k;
-    downAperture7(ccw);
-    const di = ci - i;
-    const dj = cj - j;
-    const dk = ck - k;
-    const min = Math.min(di, dj, dk);
-    digits[r] = 4 * (di - min) + 2 * (dj - min) + (dk - min);
-    i = pi;
-    j = pj;
-    k = pk;
+  // Digits, from the finest, up to 4 at a time: see the note on STEPS. `| 0`
+  // keeps a and b 32-bit integers (they are below 2²⁴), so that V8 uses integer
+  // `%` and division, not floating point: 1.6× faster.
+  let a = (i - k) | 0;
+  let b = (j - k) | 0;
+  for (let r = res; r >= 1; ) {
+    const n = r < 4 ? r : 4;
+    const s = 4 * (r & 1) + n - 1;
+    if (STEP_BUILT[s] === 0) buildStep(s);
+    const e = 3 * (2401 * s + 49 * ((a % 49 + 49) % 49) + ((b % 49 + 49) % 49));
+    let packed = STEPS[e];
+    for (let t = 0; t < n; t++, packed >>= 3) digits[r - t] = packed & 7;
+    const x = (a - STEPS[e + 1]) | 0;
+    const y = (b - STEPS[e + 2]) | 0;
+    const m = 5 * s;
+    a = ((STEP_INV[m] * x + STEP_INV[m + 1] * y) / STEP_INV[m + 4]) | 0;
+    b = ((STEP_INV[m + 2] * x + STEP_INV[m + 3] * y) / STEP_INV[m + 4]) | 0;
+    r -= n;
   }
+  const min = a < b ? (a < 0 ? a : 0) : b < 0 ? b : 0;
+  i = a - min;
+  j = b - min;
+  k = -min;
 
   // Base cell, and the digits in its orientation.
   const entry = FACE_BASE[27 * f + 9 * i + 3 * j + k];
   const base = entry >> 3;
   const rotations = entry & 7;
-  if (PENTAGONS.has(base)) {
+  if (IS_PENTAGON[base] === 1) {
     // Out of the deleted K axis.
     if (firstDigit(res) === 1) {
       const offset = CW_OFFSET[base];

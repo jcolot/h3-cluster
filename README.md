@@ -35,7 +35,7 @@ for (let i = 0; i < globe.counts.length; i++) {
   `radius / separation`, so Martinique stays apart from France while groups that almost overlap still merge.
   supercluster counts categories with `map` and `reduce` but merges them all. Keeping them apart there takes one index
   per category, with no setting in between.
-- **Fast to build.** The points are sorted once: about 1 s for a million, 4 times faster than supercluster (0.5 s
+- **Fast to build.** The points are sorted once: about 0.5 s for a million, 8 times faster than supercluster (0.3 s
   from cells).
 - **Stable.** Clusters are made of fixed H3 cells, and a margin around the view keeps those inside it from changing
   when the map moves. They change smoothly with fractional zooms, and keep merging at any zoom.
@@ -348,7 +348,9 @@ latitude comes from an `asin` close to 1.
 
 **Points to cells.** The reverse: the point goes to the nearest face, then to the face's tangent plane in the same
 direction, and to the hex grid of the resolution there. The digits come from the hex's position in each of its
-parents, up to the base cell. Each point costs four `sin` and `cos`, then integer arithmetic.
+parents, up to the base cell, 4 at a time: two resolutions down scale the grid by 7 and rotate it, so 4 digits depend
+only on the hex's coordinates modulo 49, read from a table. Each point costs four `sin` and `cos`, then integer
+arithmetic.
 
 **The index.** Sorted by base cell and digits, the cells of any parent are next to each other: one range, found by
 binary search. Running totals of the centers give the sum of any range in constant time.
@@ -377,9 +379,9 @@ Node 22 on an Apple M1 Pro (`npm run bench`). PointIndex is the same algorithm, 
 
 | | h3-cluster | h3o-wasm PointIndex | supercluster |
 | --- | --- | --- | --- |
-| Build, from points | 1.1 s | 0.72 s | 4.3 s |
-| Build, from res-15 cells | 0.5 s | | |
-| Build, from GeoJSON, with a sum and a maximum | 1.2 s | | 5.0 s |
+| Build, from points | 0.5 s | 0.72 s | 4.3 s |
+| Build, from res-15 cells | 0.3 s | | |
+| Build, from GeoJSON, with a sum and a maximum | 0.8 s | | 5.0 s |
 | Flat view, MapLibre zoom 3–15 | 0.31–3.7 ms | 0.34–3.6 ms | 0.01–0.15 ms |
 | Globe view, zoom 0–16 | 0.17–8.8 ms | similar | no globe |
 
@@ -396,7 +398,9 @@ Groups on 1M points in 200 groups (`npm run bench:group`): the same build time, 
 without groups, whatever the separation.
 
 `cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
-`cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.9 µs per point, like `h3-js`.
+`cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.6 µs per point, 1.2 times faster than
+`h3-js` at res 5 and 2 times at res 15; half of it is the hex string, and the index, which keeps cells as numbers,
+encodes points in 0.25 to 0.3 µs.
 
 ## Accuracy
 

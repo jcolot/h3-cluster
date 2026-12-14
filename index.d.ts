@@ -14,6 +14,8 @@ export interface Clusters {
   counts: Uint32Array;
   /** Mean position of each cluster's cells, on the sphere: [lat, lng, lat, lng, ...] in degrees. */
   centers: Float64Array;
+  /** In an index with groups, the group of each cluster: that of its largest member cell. */
+  groups?: unknown[];
 }
 
 export interface ViewClusters extends Clusters {
@@ -25,6 +27,19 @@ export interface ViewClusters extends Clusters {
   memberCells: BigUint64Array;
   /** Cluster `i` owns `memberCells` from `memberOffsets[i]` to `memberOffsets[i + 1]`. */
   memberOffsets: Uint32Array;
+  /** In an index with groups, the group of each member cell: a cell can be in the clusters of several groups. */
+  memberGroups?: unknown[];
+}
+
+/** How views treat groups. */
+export interface GroupViewOptions {
+  /**
+   * Clusters of different groups merge only within the merge radius divided
+   * by `separation`, a number >= 1: 1 ignores groups (but a cell of several
+   * groups is still one candidate per group), Infinity (default) never
+   * merges across groups.
+   */
+  separation?: number;
 }
 
 /** A globe map, seen from straight above its center. */
@@ -42,6 +57,8 @@ export interface GlobeView {
   renderer?: 'maplibre' | 'mapbox' | 'deck.gl';
   /** Vertical field of view in degrees (default 36.87, the renderers' default). */
   fov?: number;
+  /** For an index with groups: see `GroupViewOptions`. */
+  separation?: number;
 }
 
 export interface GlobeClusters extends ViewClusters {
@@ -72,12 +89,21 @@ export interface ClusterOptions {
    * the view, each with a count of 1.
    */
   minPoints?: number;
+  /**
+   * The group of the input at `index`, any value (compared like Map keys),
+   * such as a country. Views cluster each group on its own, and merge
+   * clusters of different groups only as `separation` lets them.
+   */
+  group?: (index: number) => unknown;
 }
 
 export interface IndexOptions extends ClusterOptions {
   /** Resolution of the points' cells, 0 to 15 (default 15): the finest that can be clustered. */
   res?: number;
 }
+
+/** `IndexOptions` for GeoJSON: `group(properties, index)`, like `map`. */
+export type GeoJSONOptions<Q = any> = Omit<IndexOptions, 'group'> & { group?: (properties: Q, index: number) => unknown };
 
 /**
  * A GeoJSON point, with coordinates [lng, lat], or a MultiPoint: one point
@@ -254,16 +280,21 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    */
   static fromGeoJSON<Q, P extends object>(
     points: PointFeatures<Q>,
-    options: IndexOptions & { map: (properties: Q, index: number) => P; reduce: Reduce<P> },
+    options: GeoJSONOptions<Q> & { map: (properties: Q, index: number) => P; reduce: Reduce<P> },
   ): ClusterIndex<P>;
-  static fromGeoJSON<Q>(points: PointFeatures<Q>, options: IndexOptions & { reduce: Reduce<NonNullable<Q>> }): ClusterIndex<NonNullable<Q>>;
-  static fromGeoJSON(points: PointFeatures, options?: IndexOptions): ClusterIndex;
+  static fromGeoJSON<Q>(points: PointFeatures<Q>, options: GeoJSONOptions<Q> & { reduce: Reduce<NonNullable<Q>> }): ClusterIndex<NonNullable<Q>>;
+  static fromGeoJSON<Q = any>(points: PointFeatures<Q>, options?: GeoJSONOptions<Q>): ClusterIndex;
 
   /**
    * Positions, in the input, of the cells or points inside `cell`: a cell of
    * a cluster, or of `memberCells`. It must be at most as fine as the index.
+   * In an index with groups, those of `group` only, if given, as in
+   * `memberGroups`.
    */
-  members(cell: string | bigint): Uint32Array;
+  members(cell: string | bigint, group?: unknown): Uint32Array;
+
+  /** The value of each group, in the order they first come in the input; null without groups. */
+  readonly groups: unknown[] | null;
 
   /**
    * Positions, in the input, of the points or cells of cluster `i` of
@@ -295,7 +326,10 @@ export class ClusterIndex<P extends object | undefined = undefined> {
   /** Finest resolution that can be clustered: the coarsest of the cells'. */
   readonly resolution: number;
 
-  /** Groups the cells by their parent at `res`, in ascending cell order. */
+  /**
+   * Groups the cells by their parent at `res`, in ascending cell order; with
+   * groups, by group and parent, in group then cell order.
+   */
   cluster(res: number): WithProperties<Clusters, P>;
 
   /**
@@ -310,11 +344,13 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    *   tiles, like Leaflet and Google Maps.
    * @param radius Merge distance in pixels (default 40). From the largest to
    *   the smallest, each cluster absorbs those within it.
+   * @param options `separation`, for an index with groups.
    */
   clusterView(
     bounds: Bounds,
     zoom: number,
     radius?: number,
+    options?: GroupViewOptions,
   ): WithProperties<ViewClusters, P>;
 
   /**
@@ -322,7 +358,13 @@ export class ClusterIndex<P extends object | undefined = undefined> {
    * `viewRadius` degrees around `lat`, `lng` (up to 180, the whole globe),
    * merging clusters within `mergeRadius` degrees.
    */
-  clusterGlobe(lat: number, lng: number, viewRadius: number, mergeRadius: number): WithProperties<ViewClusters, P>;
+  clusterGlobe(
+    lat: number,
+    lng: number,
+    viewRadius: number,
+    mergeRadius: number,
+    options?: GroupViewOptions,
+  ): WithProperties<ViewClusters, P>;
 
   /**
    * Clusters what a globe map shows, with the merge distance in pixels. Tilt

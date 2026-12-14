@@ -553,6 +553,28 @@ function resolutionOption(options) {
   return res;
 }
 
+/** `options.group`: a function, or nothing. */
+function groupOption(options) {
+  const group = options?.group;
+  if (group !== undefined && typeof group !== 'function') throw new TypeError('options.group must be a function');
+  return group ?? null;
+}
+
+/** `options.separation` of a view: Infinity by default. */
+function separationOption(options, name = 'options') {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError(`${name} must be an object, like { separation: 2 }`);
+  }
+  const separation = options?.separation ?? Infinity;
+  if (!(typeof separation === 'number' && separation >= 1)) {
+    throw new RangeError(`${name}.separation must be a number >= 1, or Infinity`);
+  }
+  return separation;
+}
+
+/** Any group, for `#range`. */
+const ALL = Symbol('all groups');
+
 /** `options.minPoints`: 2 by default. */
 function minPointsOption(options) {
   const minPoints = options?.minPoints ?? 2;
@@ -597,12 +619,14 @@ function number(view, key, fallback) {
 }
 
 /**
- * Clusters before merging, one per cell: the cell (`prefix` at `res`), its
- * number of input cells, and the sum of their centers.
+ * Clusters before merging, one per cell and group: the cell (`prefix` at
+ * `res`), its group, its number of input cells, and the sum of their centers.
  */
 class Candidates {
-  constructor() {
-    /** Whether the candidates came in cell order, as they usually do. */
+  /** @param {Array | null} values The value of each group, if the index has groups. */
+  constructor(values = null) {
+    this.values = values;
+    /** Whether the candidates came in group and cell order, as they usually do. */
     this.inOrder = true;
     this.prefix = [];
     this.res = [];
@@ -613,11 +637,18 @@ class Candidates {
     /** Range of sorted inputs in each candidate. */
     this.start = [];
     this.end = [];
+    this.group = [];
   }
 
-  add(prefix, res, count, x, y, z, start, end) {
+  add(prefix, res, count, x, y, z, start, end, group) {
     const last = this.prefix.length - 1;
-    if (last >= 0 && (res < this.res[last] || (res === this.res[last] && prefix < this.prefix[last]))) this.inOrder = false;
+    if (last >= 0) {
+      const g = this.group[last];
+      if (group < g || (group === g && (res < this.res[last] || (res === this.res[last] && prefix < this.prefix[last])))) {
+        this.inOrder = false;
+      }
+    }
+    this.group.push(group);
     this.prefix.push(prefix);
     this.res.push(res);
     this.count.push(count);
@@ -628,9 +659,9 @@ class Candidates {
     this.end.push(end);
   }
 
-  /** Indexes of `kept` (ascending), largest first, then in cell order. */
+  /** Indexes of `kept` (ascending), largest first, then in group and cell order. */
   order(kept) {
-    const { count, res, prefix } = this;
+    const { count, res, prefix, group } = this;
     const n = this.count.length;
     let max = 0;
     for (const i of kept) max = Math.max(max, count[i]);
@@ -643,7 +674,7 @@ class Candidates {
       for (let m = 0; m < kept.length; m++) out[m] = packed[m] % n;
       return out;
     }
-    return Uint32Array.from(kept).sort((a, b) => count[b] - count[a] || res[a] - res[b] || prefix[a] - prefix[b]);
+    return Uint32Array.from(kept).sort((a, b) => count[b] - count[a] || group[a] - group[b] || res[a] - res[b] || prefix[a] - prefix[b]);
   }
 }
 
@@ -718,6 +749,10 @@ class Merged {
     }
     words = new Uint32Array(out.memberCells.buffer);
     this.members.forEach((i, m) => writeCell(words, m, c.prefix[i], c.res[i]));
+    if (c.values) {
+      out.groups = this.seeds.map((s) => c.values[c.group[s]]);
+      out.memberGroups = this.members.map((i) => c.values[c.group[i]]);
+    }
     return out;
   }
 }
@@ -822,9 +857,10 @@ class View {
   /**
    * Merges the candidates by distance on the map, largest first. Clusters
    * of 2 to `minPoints - 1` are kept wherever their center is: their
-   * points are shown one by one, if inside the view.
+   * points are shown one by one, if inside the view. Clusters of different
+   * groups merge only within `radius / separation`.
    */
-  merge(c, minPoints) {
+  merge(c, minPoints, separation) {
     const { padded, radius } = this;
     const kept = [];
     const xs = [];
@@ -840,7 +876,8 @@ class View {
     const n = nodes.length;
     const x = new Float64Array(n);
     const y = new Float64Array(n);
-    for (let m = 0; m < n; m++) [x[m], y[m]] = [xs[nodes[m]], ys[nodes[m]]];
+    const groups = new Uint32Array(n);
+    for (let m = 0; m < n; m++) [x[m], y[m], groups[m]] = [xs[nodes[m]], ys[nodes[m]], c.group[nodes[m]]];
 
     // Grid of tiles at least as wide as the radius: what can be merged with
     // a cluster is in the tiles around it. When the view goes around the
@@ -864,6 +901,7 @@ class View {
     const gTile = gather(tiles, grid);
     const gx = gather(x, grid);
     const gy = gather(y, grid);
+    const gGroup = gather(groups, grid);
     /** First grid position at or after the tile `row`, `col`. */
     const find = (row, col) => {
       if (pairs) return lowerBound(gTile, 0, n, row * columns + col);
@@ -880,6 +918,10 @@ class View {
     // Squared distances, with Math.hypot (like Rust) only close to the radius.
     const near2 = radius * radius * (1 - 1e-9);
     const far2 = radius * radius * (1 + 1e-9);
+    // Between groups: radius / separation, or never.
+    const apart = radius / separation;
+    const apartNear2 = apart * apart * (1 - 1e-9);
+    const apartFar2 = separation === Infinity ? -1 : apart * apart * (1 + 1e-9);
     const used = new Uint8Array(n);
     const out = new Merged(c);
     for (let seed = 0; seed < n; seed++) {
@@ -888,6 +930,7 @@ class View {
       out.start(nodes[seed]);
       const sx = x[seed];
       const sy = y[seed];
+      const sg = groups[seed];
       const row = rows[seed];
       const column = cols[seed];
       let from = Math.max(column - 1, 0);
@@ -911,7 +954,9 @@ class View {
             if (around) dx = Math.min(dx, 1 - dx);
             const dy = sy - gy[g];
             const d2 = dx * dx + dy * dy;
-            if (d2 > far2 || (d2 > near2 && Math.hypot(dx, dy) > radius)) continue;
+            if (gGroup[g] === sg) {
+              if (d2 > far2 || (d2 > near2 && Math.hypot(dx, dy) > radius)) continue;
+            } else if (d2 > apartFar2 || (d2 > apartNear2 && Math.hypot(dx, dy) > apart)) continue;
             used[i] = 1;
             out.absorb(nodes[i]);
           }
@@ -1036,7 +1081,7 @@ class Cap {
   }
 
   /** Merges the candidates by distance on the sphere, largest first, like `View.merge`. */
-  merge(c, minPoints) {
+  merge(c, minPoints, separation) {
     const [cx, cy, cz] = this.center;
     const kept = [];
     const ux = [];
@@ -1054,7 +1099,10 @@ class Cap {
     const nodes = c.order(kept);
     const n = nodes.length;
     const [x, y, z] = [new Float64Array(n), new Float64Array(n), new Float64Array(n)];
-    for (let m = 0; m < n; m++) [x[m], y[m], z[m]] = [ux[nodes[m]], uy[nodes[m]], uz[nodes[m]]];
+    const groups = new Uint32Array(n);
+    for (let m = 0; m < n; m++) [x[m], y[m], z[m], groups[m]] = [ux[nodes[m]], uy[nodes[m]], uz[nodes[m]], c.group[nodes[m]]];
+    // Between groups: radius / separation, or never.
+    const apart2 = separation === Infinity ? -1 : chord2(this.radius / separation);
 
     // Boxes of space as wide as the merge distance as a chord: what can be
     // merged with a cluster is in the 27 boxes around its own. Boxes are at
@@ -1084,12 +1132,13 @@ class Cap {
       const sx = x[seed];
       const sy = y[seed];
       const sz = z[seed];
+      const sg = groups[seed];
       for (let dx = -1; dx <= 1; dx++) {
         for (let dy = -1; dy <= 1; dy++) {
           const column = ((bx[seed] + dx) * side + by[seed] + dy) * side + bz[seed];
           for (let g = lowerBound(gridKeys, 0, n, column - 1); g < n && gridKeys[g] <= column + 1; g++) {
             const i = grid[g];
-            if (used[i] || distance2(sx, sy, sz, x[i], y[i], z[i]) > this.radius2) continue;
+            if (used[i] || distance2(sx, sy, sz, x[i], y[i], z[i]) > (groups[i] === sg ? this.radius2 : apart2)) continue;
             used[i] = 1;
             out.absorb(nodes[i]);
           }
@@ -1121,6 +1170,11 @@ export class ClusterIndex {
   #coords = null;
   /** For each result of this index: `ranges(i)`, the sorted inputs of cluster `i`. */
   #results = new WeakMap();
+  /** Groups: the value of each, the group of each sorted position, and where each group starts. */
+  #groupValues = null;
+  #groupOf = null;
+  #groupIds = null;
+  #segments;
   /** Points for the constructor, from `fromLatLngs` and `fromGeoJSON`. */
   static #input = null;
 
@@ -1131,12 +1185,15 @@ export class ClusterIndex {
    *   Properties of each cluster: `map(index)` gives those of the cell at `index` in
    *   `cells`, as a new object, and `reduce(acc, props)` adds `props` into `acc`.
    *   `minPoints` (default 2): views show clusters of fewer cells as their cells.
+   *   `group(index)` gives the group of the cell at `index`, any value: views merge
+   *   clusters of different groups only within their radius divided by `separation`.
    */
   constructor(cells, options) {
     const points = ClusterIndex.#input;
     ClusterIndex.#input = null;
     const agg = aggregation(options);
     const minPoints = minPointsOption(options);
+    const group = groupOption(options);
     let n;
     let keys;
     let vectors = null;
@@ -1167,7 +1224,35 @@ export class ClusterIndex {
         keys[at] = (hi & 0xfffff) * P32 + lo;
       });
     }
-    const order = sortOrder(keys);
+    let order = sortOrder(keys);
+    // Groups: numbered as they first come in the input, then each one a
+    // range of sorted positions, in cell order.
+    this.#segments = [0, n];
+    if (group) {
+      const ids = new Map();
+      const values = [];
+      const of = new Uint32Array(n);
+      for (let p = 0; p < n; p++) {
+        const v = group(points?.ids ? points.ids[p] : p);
+        let id = ids.get(v);
+        if (id === undefined) {
+          id = values.length;
+          ids.set(v, id);
+          values.push(v);
+        }
+        of[p] = id;
+      }
+      const starts = new Uint32Array(values.length + 1);
+      for (let p = 0; p < n; p++) starts[of[p] + 1]++;
+      for (let g = 0; g < values.length; g++) starts[g + 1] += starts[g];
+      const next = starts.slice(0, values.length);
+      const byGroup = new Uint32Array(n);
+      for (let m = 0; m < n; m++) byGroup[next[of[order[m]]]++] = order[m];
+      order = byGroup;
+      this.#groupOf = new Uint32Array(n);
+      for (let m = 0; m < n; m++) this.#groupOf[m] = of[order[m]];
+      [this.#groupValues, this.#groupIds, this.#segments] = [values, ids, Array.from(starts)];
+    }
     const sorted = new Float64Array(n);
     for (let m = 0; m < n; m++) sorted[m] = keys[order[m]];
 
@@ -1258,7 +1343,9 @@ export class ClusterIndex {
     }
     const map = options?.map ?? ((properties) => ({ ...properties }));
     const props = typeof map === 'function' ? (i) => map(features[i].properties, i) : map;
+    const group = groupOption(options);
     const agg = { minPoints: options?.minPoints };
+    if (group) agg.group = (i) => group(features[i].properties, i);
     if (options?.reduce !== undefined || options?.map !== undefined) Object.assign(agg, { map: props, reduce: options.reduce });
     return ClusterIndex.#fromPoints({ coords, res, ids, features, multi }, agg);
   }
@@ -1276,12 +1363,21 @@ export class ClusterIndex {
    * Positions, in the input, of the cells or points inside `cell`: a cell of
    * a cluster, or of `memberCells`. It must be at most as fine as the index.
    */
-  members(cell) {
-    const [a, b] = this.#range(cell);
-    if (this.#totals.mask === null) return this.#order.slice(a, b);
-    const out = new Uint32Array(this.#totals.count(a, b));
-    for (let p = a, k = 0; p < b; p++) if (this.#active(p)) out[k++] = this.#order[p];
+  members(cell, ...group) {
+    const ranges = this.#range(cell, group.length ? group[0] : ALL);
+    let total = 0;
+    for (let t = 0; t < ranges.length; t += 2) total += this.#totals.count(ranges[t], ranges[t + 1]);
+    const out = new Uint32Array(total);
+    let k = 0;
+    for (let t = 0; t < ranges.length; t += 2) {
+      for (let p = ranges[t]; p < ranges[t + 1]; p++) if (this.#active(p)) out[k++] = this.#order[p];
+    }
     return out;
+  }
+
+  /** The value of each group, in the order they first come in the input; null without groups. */
+  get groups() {
+    return this.#groupValues?.slice() ?? null;
   }
 
   /**
@@ -1355,8 +1451,8 @@ export class ClusterIndex {
     this.#aggregator?.update(ascending);
   }
 
-  /** Sorted positions of the inputs inside `cell`, as [start, end]. */
-  #range(cell) {
+  /** Sorted positions of the inputs inside `cell`, of `group` or of any, as [start, end, ...]. */
+  #range(cell, group) {
     let key = 0;
     let res = 0;
     readCell(cell, (hi, lo, r) => {
@@ -1366,9 +1462,21 @@ export class ClusterIndex {
     this.#check(res);
     const s = span(res);
     const prefix = Math.floor(key / s);
-    const a = lowerBound(this.#keys, 0, this.length, prefix * s);
-    const b = lowerBound(this.#keys, a, this.length, (prefix + 1) * s);
-    return [a, b];
+    const segments = this.#segments;
+    let [from, to] = [0, segments.length - 1];
+    if (group !== ALL) {
+      if (!this.#groupIds) throw new TypeError('this index has no groups');
+      const id = this.#groupIds.get(group);
+      if (id === undefined) return [];
+      [from, to] = [id, id + 1];
+    }
+    const out = [];
+    for (let g = from; g < to; g++) {
+      const a = lowerBound(this.#keys, segments[g], segments[g + 1], prefix * s);
+      const b = lowerBound(this.#keys, a, segments[g + 1], (prefix + 1) * s);
+      if (a < b) out.push(a, b);
+    }
+    return out;
   }
 
   /** Number of cells. */
@@ -1391,7 +1499,8 @@ export class ClusterIndex {
   #add(candidates, prefix, res, a, b) {
     const count = this.#totals.count(a, b);
     if (count === 0) return;
-    candidates.add(prefix, res, count, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b);
+    const group = this.#groupOf ? this.#groupOf[a] : 0;
+    candidates.add(prefix, res, count, this.#sum(a, b, 0), this.#sum(a, b, 1), this.#sum(a, b, 2), a, b, group);
   }
 
   /**
@@ -1451,13 +1560,16 @@ export class ClusterIndex {
     }
     const ranges = this.#results.get(clusters);
     if (ranges) return ranges(i);
-    const { memberCells: cells, memberOffsets: offsets } = clusters;
-    const list = cells && offsets ? cells.subarray(offsets[i], offsets[i + 1]) : [clusters.cells[i]];
+    const { memberCells: cells, memberOffsets: offsets, memberGroups, groups } = clusters;
+    const members = cells && offsets;
+    const list = members ? cells.subarray(offsets[i], offsets[i + 1]) : [clusters.cells[i]];
+    // With groups, each cell's own group, if the result has them.
+    const of = members ? memberGroups && ((t) => memberGroups[offsets[i] + t]) : groups && (() => groups[i]);
     const found = [];
-    for (const cell of list) {
-      const [a, b] = this.#range(cell);
-      if (a < b) found.push([a, b]);
-    }
+    list.forEach((cell, t) => {
+      const ranges = this.#range(cell, of && this.#groupIds ? of(t) : ALL);
+      for (let r = 0; r < ranges.length; r += 2) found.push([ranges[r], ranges[r + 1]]);
+    });
     return found.sort((x, y) => x[0] - y[0]).flat();
   }
 
@@ -1566,7 +1678,7 @@ export class ClusterIndex {
           const [x, y, z] = [this.#sum(p, p + 1, 0), this.#sum(p, p + 1, 1), this.#sum(p, p + 1, 2)];
           if (!region.inside(x, y, z)) continue;
           const seed = c.count.length;
-          c.add(Math.floor(this.#keys[p] / s), res, 1, x, y, z, p, p + 1);
+          c.add(Math.floor(this.#keys[p] / s), res, 1, x, y, z, p, p + 1, c.group[i]);
           merged.seeds.push(seed);
           merged.count.push(1);
           merged.x.push(x);
@@ -1606,7 +1718,10 @@ export class ClusterIndex {
         for (let d = 0; d < 7; d++) visit(8 * prefix + d, res + 1, a, b);
       } else ranges.push(a, b);
     };
-    for (let base = 0; base < 122; base++) visit(base, 0, 0, keys.length);
+    const segments = this.#segments;
+    for (let g = 0; g + 1 < segments.length; g++) {
+      this.#split(segments[g], segments[g + 1], 0, (base, a, b) => visit(base, 0, a, b));
+    }
     return ranges;
   }
 
@@ -1616,13 +1731,17 @@ export class ClusterIndex {
   }
 
   /**
-   * Groups the cells by their parent at `res`, in ascending cell order.
+   * Groups the cells by their parent at `res`, in ascending cell order; in
+   * an index with groups, by group and parent, in group then cell order.
    * Each center is the mean of the cells' centers, on the sphere.
    */
   cluster(res) {
     this.#check(res);
-    const c = new Candidates();
-    this.#split(0, this.length, res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
+    const c = new Candidates(this.#groupValues);
+    const segments = this.#segments;
+    for (let g = 0; g + 1 < segments.length; g++) {
+      this.#split(segments[g], segments[g + 1], res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
+    }
     const n = c.count.length;
     const out = { cells: new BigUint64Array(n), counts: Uint32Array.from(c.count), centers: new Float64Array(2 * n) };
     const words = new Uint32Array(out.cells.buffer);
@@ -1631,6 +1750,7 @@ export class ClusterIndex {
       out.centers[2 * m] = Math.atan2(c.z[m], Math.hypot(c.x[m], c.y[m])) * DEG;
       out.centers[2 * m + 1] = Math.atan2(c.y[m], c.x[m]) * DEG;
     }
+    if (c.values) out.groups = c.group.map((g) => c.values[g]);
     const agg = this.#aggregator;
     if (agg) out.properties = c.start.map((a, m) => agg.range(a, c.end[m]));
     this.#results.set(out, (m) => [c.start[m], c.end[m]]);
@@ -1649,16 +1769,19 @@ export class ClusterIndex {
    *
    * From the largest to the smallest, each cluster absorbs those within
    * `radius` pixels (default 40). Clusters are returned in that order, if
-   * their center is inside `bounds`.
+   * their center is inside `bounds`. In an index with groups, clusters of
+   * different groups merge only within `radius / options.separation`
+   * (default Infinity: never).
    */
-  clusterView(bounds, zoom, radius = 40) {
+  clusterView(bounds, zoom, radius = 40, options = undefined) {
     const view = new View(bounds, zoom, radius);
+    const separation = separationOption(options);
     const finest = this.resolution;
     const coarse = view.resolution(1, finest);
     const ranges = this.#near(view, coarse);
     // Mercator stretches cells away from the equator, so they need a finer
     // resolution there. Each coarse cell picks its own from its first cell.
-    const c = new Candidates();
+    const c = new Candidates(this.#groupValues);
     for (let r = 0; r < ranges.length; r += 2) {
       this.#split(ranges[r], ranges[r + 1], coarse, (_, a, b) => {
         const p = this.#totals.first(a, b);
@@ -1668,7 +1791,7 @@ export class ClusterIndex {
         this.#split(a, b, res, (prefix, start, end) => this.#add(c, prefix, res, start, end));
       });
     }
-    return this.#output(view.merge(c, this.#minPoints), view);
+    return this.#output(view.merge(c, this.#minPoints, separation), view);
   }
 
   /**
@@ -1678,9 +1801,11 @@ export class ClusterIndex {
    * to 180: the whole globe). From the largest to the smallest, each cluster
    * absorbs those within `mergeRadius` degrees, measured along the sphere.
    * Clusters are returned in that order, if their center is inside the view.
+   * `options.separation` is as for `clusterView`.
    */
-  clusterGlobe(lat, lng, viewRadius, mergeRadius) {
-    return this.#cap(new Cap(lat, lng, viewRadius, mergeRadius));
+  clusterGlobe(lat, lng, viewRadius, mergeRadius, options = undefined) {
+    const separation = separationOption(options);
+    return this.#cap(new Cap(lat, lng, viewRadius, mergeRadius), separation);
   }
 
   /**
@@ -1695,23 +1820,24 @@ export class ClusterIndex {
    * `renderer` says how the globe's size depends on the zoom: "maplibre"
    * (default) and "deck.gl" scale it with the latitude of the center,
    * "mapbox" does so only from zoom 3 to 5. `fov` is the vertical field of
-   * view in degrees (default 36.87, the renderers' default).
+   * view in degrees (default 36.87, the renderers' default). `separation`
+   * is as for `clusterView`.
    */
   clusterGlobeView(view) {
     const cap = Cap.fromView(view);
-    const out = this.#cap(cap);
+    const out = this.#cap(cap, separationOption(view, 'view'));
     out.viewRadius = cap.view * DEG;
     out.mergeRadius = cap.radius * DEG;
     return out;
   }
 
-  #cap(cap) {
+  #cap(cap, separation) {
     const res = cap.resolution(this.resolution);
     const ranges = this.#near(cap, res);
-    const c = new Candidates();
+    const c = new Candidates(this.#groupValues);
     for (let r = 0; r < ranges.length; r += 2) {
       this.#split(ranges[r], ranges[r + 1], res, (prefix, a, b) => this.#add(c, prefix, res, a, b));
     }
-    return this.#output(cap.merge(c, this.#minPoints), cap);
+    return this.#output(cap.merge(c, this.#minPoints, separation), cap);
   }
 }

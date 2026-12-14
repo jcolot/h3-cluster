@@ -4,8 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>h3-cluster: power plants by fuel</title>
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">
-<script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.22.0/dist/maplibre-gl.css">
 <style>
   :root { font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #1f2328; }
   html, body { margin: 0; height: 100%; }
@@ -28,6 +27,7 @@
   .choice { display: flex; gap: 7px; margin: 3px 0; }
   .choice > span { width: 66px; flex: none; }
   .choice label { white-space: nowrap; }
+  .choice select { font: inherit; }
   #timings { font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: #59636e; margin: 0; white-space: pre; }
   footer { margin-top: 12px; font-size: 11px; color: #59636e; }
   .maplibregl-popup-content { font: 12px/1.4 system-ui, sans-serif; padding: 8px 10px; }
@@ -55,9 +55,12 @@
   <h2>Display</h2>
   <div class="choice">
     <span>Show as</span>
-    <label><input type="radio" name="glyph" value="dots" checked> dots</label>
-    <label><input type="radio" name="glyph" value="donut"> donuts</label>
-    <label><input type="radio" name="glyph" value="bars"> bars</label>
+    <select id="glyph">
+      <option value="dots" selected>clustered dots</option>
+      <option value="scattered">scattered dots</option>
+      <option value="donut">donuts</option>
+      <option value="bars">bars</option>
+    </select>
   </div>
   <div class="choice">
     <span>Sized by</span>
@@ -77,11 +80,14 @@
 
   <footer>
     Data: <a href="https://datasets.wri.org/dataset/globalpowerplantdatabase">WRI Global Power Plant Database</a>
-    v1.3 (CC BY 4.0). Hover a cluster for its fuels, click it for its largest plants.
+    v1.3 (CC BY 4.0). Hover a cluster for its fuels, click it for its largest plants; hover a scattered plant for its
+    name.
   </footer>
 </aside>
 
 <script type="module">
+// MapLibre GL JS 6 is an ES module only, without a global.
+import * as maplibregl from 'https://unpkg.com/maplibre-gl@6.22.0/dist/maplibre-gl.mjs';
 import { ClusterIndex, packFeatures } from '../src/index.js';
 
 const DATA = 'https://raw.githubusercontent.com/wri/global-power-plant-database/master/output_database/global_power_plant_database.csv';
@@ -215,10 +221,25 @@ map.addLayer({
   },
 });
 
+// Each plant on its own, without clustering, for comparison.
+map.addSource('plants', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+map.addLayer({
+  id: 'plants',
+  type: 'circle',
+  source: 'plants',
+  layout: { visibility: 'none', 'circle-sort-key': ['-', ['get', 'mw']] },
+  paint: {
+    'circle-color': ['match', ['get', 'fuel'], ...COLORS.flatMap((color, c) => [c, color]), COLORS[COLORS.length - 1]],
+    'circle-radius': 3,
+    'circle-stroke-color': 'rgba(255, 255, 255, 0.8)',
+    'circle-stroke-width': 0.5,
+  },
+}, 'dots');
+
 // ---------------------------------------------------------------- glyphs
 
 // Donuts and bar charts are images, drawn the first time a cluster needs
-// one. Their names hold what they show, rounded: "donut:radius:units" with
+// one, by the map's missing image resolver. Their names hold what they show, rounded: "donut:radius:units" with
 // 60 units around the ring, "bars:height:heights" in pixels. Clusters with
 // about the same mix share an image.
 const DPR = Math.min(window.devicePixelRatio || 1, 3);
@@ -284,11 +305,14 @@ function drawBars(height, heights) {
   return context.getImageData(0, 0, context.canvas.width, context.canvas.height);
 }
 
-map.on('styleimagemissing', (e) => {
-  const [kind, size, list] = e.id.split(':');
+// MapLibre 6 asks this resolver for missing images, and waits for it: the
+// `styleimagemissing` event comes too late to add them for the icons that
+// need them.
+map.setMissingStyleImageResolver((id) => {
+  const [kind, size, list] = id.split(':');
   if (kind !== 'donut' && kind !== 'bars') return;
   const values = list.split(',').map(Number);
-  map.addImage(e.id, kind === 'donut' ? drawDonut(Number(size), values) : drawBars(Number(size), values), { pixelRatio: DPR });
+  map.addImage(id, kind === 'donut' ? drawDonut(Number(size), values) : drawBars(Number(size), values), { pixelRatio: DPR });
   images++;
 });
 
@@ -352,6 +376,8 @@ $('fuels').innerHTML = FUELS.map((fuel, c) => `
   <span class="count" id="count-${c}"></span></label>`).join('');
 
 let filterMs = 0;
+/** Whether the scattered plants are out of date: the filters changed since they were drawn. */
+let scatteredDirty = true;
 function filter() {
   const t = performance.now();
   if (enabled.every(Boolean)) fuelDim.filterAll();
@@ -366,6 +392,7 @@ function filter() {
   else yearDim.filterRange(since, Infinity);
   $('year-value').textContent = since === Number($('year').min) ? 'any year' : `${since} (known years only)`;
   filterMs = performance.now() - t;
+  scatteredDirty = true;
   update();
 }
 
@@ -379,7 +406,8 @@ $('radius').addEventListener('input', () => {
   $('radius-value').textContent = `${$('radius').value} px`;
   update();
 });
-for (const input of document.querySelectorAll('input[name=size], input[name=glyph]')) input.addEventListener('change', update);
+for (const input of document.querySelectorAll('input[name=size]')) input.addEventListener('change', update);
+$('glyph').addEventListener('change', update);
 for (const input of document.querySelectorAll('input[name=projection]')) {
   input.addEventListener('change', () => {
     map.setProjection({ type: input.value });
@@ -402,33 +430,60 @@ function update() {
   }
   const t1 = performance.now();
   const byMW = document.querySelector('input[name=size]:checked').value === 'mw';
-  const kind = document.querySelector('input[name=glyph]:checked').value;
+  const kind = $('glyph').value;
   const counts = (i) => (byMW ? view.properties[i].mw : view.properties[i].n);
   // The radius of a whole cluster: 8 px for 1 plant, 20 px for 100; 5 px
   // for 10 MW, 13 px for 1 GW, 26 px for 700 GW.
   const size = byMW ? (total) => 4 + 4.5 * Math.log10(1 + total / 10) : (total) => 8 + 6 * Math.log10(total);
-  let dots;
+  // The plants kept: the base cells, with their properties.
+  const world = index.cluster(0);
+  let dots = [];
   if (kind === 'dots') {
     dots = packFeatures(view, counts, { iconRadius: ICON, size });
     for (const dot of dots) dot.properties.glyph = `dot-${dot.properties.category}`;
-  } else dots = glyphFeatures(view, counts, kind, size);
+  } else if (kind !== 'scattered') dots = glyphFeatures(view, counts, kind, size);
+  let scattered = 0;
+  if (kind === 'scattered') {
+    // Each plant, 3 px; by MW, from 1.5 px for 1 MW to 18 px for 22.5 GW.
+    map.setPaintProperty('plants', 'circle-radius', byMW
+      ? ['interpolate', ['linear'], ['sqrt', ['get', 'mw']], 1, 1.5, 150, 18]
+      : 3);
+    if (scatteredDirty) {
+      const features = [];
+      for (let i = 0; i < world.counts.length; i++) {
+        for (const p of index.leaves(world, i, Infinity)) {
+          features.push({
+            type: 'Feature',
+            properties: { id: p, fuel: plants.fuel[p], mw: plants.mw[p] },
+            geometry: { type: 'Point', coordinates: [plants.coords[2 * p + 1], plants.coords[2 * p]] },
+          });
+        }
+      }
+      map.getSource('plants').setData({ type: 'FeatureCollection', features });
+      scatteredDirty = false;
+    }
+    scattered = world.counts.reduce((a, b) => a + b, 0);
+  }
+  map.setLayoutProperty('plants', 'visibility', kind === 'scattered' ? 'visible' : 'none');
   const t2 = performance.now();
   map.getSource('dots').setData({ type: 'FeatureCollection', features: dots });
   const t3 = performance.now();
 
-  // The plants kept, by fuel: the base cells' properties.
-  const world = index.cluster(0);
   const kept = FUELS.map(() => 0);
   let total = 0;
   for (const p of world.properties) p.n.forEach((v, c) => (kept[c] += v));
   for (const v of kept) total += v;
   kept.forEach((v, c) => ($(`count-${c}`).textContent = fmt.format(v)));
-  $('status').textContent = `${fmt.format(total)} of ${fmt.format(plants.n)} plants · ${fmt.format(view.counts.length)} clusters on screen`;
+  $('status').textContent = kind === 'scattered'
+    ? `${fmt.format(total)} of ${fmt.format(plants.n)} plants, not clustered`
+    : `${fmt.format(total)} of ${fmt.format(plants.n)} plants · ${fmt.format(view.counts.length)} clusters on screen`;
   $('timings').textContent = [
     `build index  ${ms(buildMs)}`,
     `last filter  ${ms(filterMs)}`,
     `view         ${ms(t1 - t0)}`,
-    `${kind.padEnd(5)} ${String(dots.length).padStart(5)} icons ${ms(t2 - t1).trimStart()}`,
+    kind === 'scattered'
+      ? `plants ${String(scattered).padStart(6)} ${ms(t2 - t1).trimStart()}`
+      : `${kind.padEnd(5)} ${String(dots.length).padStart(5)} icons ${ms(t2 - t1).trimStart()}`,
     `images drawn ${String(images).padStart(6)}`,
     `setData      ${ms(t3 - t2)}`,
   ].join('\n');
@@ -470,6 +525,20 @@ map.on('click', 'dots', (e) => {
       <td><span class="swatch" style="background:${COLORS[plants.fuel[p]]}"></span>${escape(plants.name[p])}</td>
       <td>${escape(plants.country[p])}</td><td class="num">${mwText(plants.mw[p])}</td></tr>`).join('')}</table>
     </div>`).addTo(map);
+});
+
+map.on('mousemove', 'plants', (e) => {
+  map.getCanvas().style.cursor = 'pointer';
+  const p = e.features[0].properties.id;
+  const year = Number.isNaN(plants.year[p]) ? '' : ` · ${plants.year[p]}`;
+  popup.setLngLat([plants.coords[2 * p + 1], plants.coords[2 * p]]).setHTML(`<div class="popup">
+    <div class="head">${escape(plants.name[p])}</div>
+    <span class="swatch" style="background:${COLORS[plants.fuel[p]]}"></span>${FUELS[plants.fuel[p]]} · ${mwText(plants.mw[p])}${year}
+    <div>${escape(plants.country[p])}</div></div>`).addTo(map);
+});
+map.on('mouseleave', 'plants', () => {
+  map.getCanvas().style.cursor = '';
+  popup.remove();
 });
 
 function escape(text) {

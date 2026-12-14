@@ -39,10 +39,9 @@ for (let i = 0; i < globe.counts.length; i++) {
 ## Demo
 
 `npm run demo` serves [`demo/power-plants.html`](demo/power-plants.html) at http://localhost:8080: the 35,000 plants
-of the WRI Global Power Plant Database, clustered on a flat map or a globe, each cluster as its fuels: dots packed by
-`packFeatures`, a donut, or a bar chart with one bar per fuel, to compare them. Filters on fuel, capacity and
-commissioning year. It loads the data from GitHub and MapLibre
-from unpkg.
+of the WRI Global Power Plant Database, on a flat map or a globe: each cluster as its fuels, in dots packed by
+`packFeatures`, a donut or a bar chart with one bar per fuel; or every plant on its own, without clustering, to compare.
+Filters on fuel, capacity and commissioning year. It loads the data from GitHub and MapLibre GL JS 6 from unpkg.
 
 ## Install
 

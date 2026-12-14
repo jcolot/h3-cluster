@@ -1,7 +1,7 @@
 # h3-cluster
 
 Cluster points or [H3](https://h3geo.org) cells for map markers, on flat maps and on globes, in plain JavaScript: no H3
-library, no WebAssembly, no dependencies, 17 KB gzipped.
+library, no WebAssembly, no dependencies, 18 KB gzipped.
 
 ```js
 import { ClusterIndex } from 'h3-cluster';
@@ -41,7 +41,7 @@ for (let i = 0; i < globe.counts.length; i++) {
 `npm run demo` serves [`demo/power-plants.html`](demo/power-plants.html) at http://localhost:8080: the 35,000 plants
 of the WRI Global Power Plant Database, on a flat map or a globe: each cluster as its fuels, in dots packed by
 `packFeatures`, a donut or a bar chart with one bar per fuel; or every plant on its own, without clustering, to compare.
-Filters on fuel, capacity and commissioning year. It loads the data from GitHub and MapLibre GL JS 6 from unpkg.
+Filters on fuel, capacity and commissioning year; clusters by country, with a separation slider. It loads the data from GitHub and MapLibre GL JS 6 from unpkg.
 
 ## Install
 
@@ -131,6 +131,25 @@ type.filterFunction((t) => t === 'earthquake');
 milliseconds. `filterFunction` goes through every point. Results from before a change still work with `leaves` and
 `features`, which give the points kept now: take a new view after a change.
 
+## Groups
+
+`group` puts each point or cell in a group, such as its country: views cluster each group on its own, and merge
+clusters of different groups only within the merge radius divided by `separation`:
+
+```js
+const index = ClusterIndex.fromGeoJSON(plants, { group: (props) => props.country });
+
+index.clusterView(bounds, zoom, 60);                     // never across borders (separation: Infinity)
+index.clusterView(bounds, zoom, 60, { separation: 3 });  // across borders within 20 pixels
+index.clusterView(bounds, zoom, 60, { separation: 1 });  // borders only split cells
+```
+
+Distance still decides: a group is not one cluster. The points of a country far from each other, such as Martinique
+and mainland France, merge only when they are within the radius, like any others. In between, clusters near a border
+take their own country's points first, rather than those of the larger cluster across it. Each cluster has the group
+of its largest member in `groups`, and its member cells have theirs in `memberGroups`: a cell on a border can be in
+clusters of each of its groups. Groups cost little: on 1M points in 200 groups, views take the same time.
+
 ## Categories
 
 Instead of one circle, a cluster can show one dot per category, packed around its center, with each dot's area in
@@ -188,25 +207,25 @@ direction of its place between them, as close to the center as it fits. A pack o
 
 ## API
 
-### `ClusterIndex.fromLatLngs(coords, { res, minPoints, map, reduce })`
+### `ClusterIndex.fromLatLngs(coords, { res, minPoints, map, reduce, group })`
 
 Sorts points, a flat `[lat, lng, lat, lng, ...]` array in degrees, by their H3 cell at `res` (default 15): clusters can
 be at most that fine (`index.resolution`). Cluster centers are the mean of the points. `map(index)` gives the
-properties of the point at `index`, as a new object.
+properties of the point at `index`, as a new object, and `group(index)` its group, any value compared like `Map` keys.
 
-### `ClusterIndex.fromGeoJSON(points, { res, minPoints, map, reduce })`
+### `ClusterIndex.fromGeoJSON(points, { res, minPoints, map, reduce, group })`
 
 The same, for GeoJSON points: a FeatureCollection or an array of features, with coordinates `[lng, lat]`. A MultiPoint
 is one point per coordinate, each with the feature's properties and position. Features without a geometry are left
 out; geometries other than Point and MultiPoint are an error. `map(properties, index)` gives the
-properties of a feature; without it, `reduce` gets a copy of each feature's properties. Positions, as in `members`, are
-those of the features.
+properties of a feature; without it, `reduce` gets a copy of each feature's properties. `group(properties, index)` gives
+its group. Positions, as in `members`, are those of the features.
 
-### `new ClusterIndex(cells, { minPoints, map, reduce })`
+### `new ClusterIndex(cells, { minPoints, map, reduce, group })`
 
 Sorts `cells`: a `BigUint64Array`, or an array of hex strings or bigints. They can have any resolution; clusters can be
 at most as fine as the coarsest of them (`index.resolution`). Cluster centers are the mean of the cells' centers.
-`map(index)` gives the properties of the cell at `index`, as a new object.
+`map(index)` gives the properties of the cell at `index`, as a new object, and `group(index)` its group.
 
 `minPoints` (default 2) is the smallest cluster that views show, like in supercluster. A cluster of fewer points or
 cells is shown as those of them inside the view, each with a count of 1, at its own position, in place of the cluster.
@@ -223,17 +242,22 @@ use it.
 | `memberCells` | `BigUint64Array`: the cells the clusters merged, one cluster after the other (views only). |
 | `memberOffsets` | `Uint32Array`: cluster `i` owns `memberCells` from `memberOffsets[i]` to `memberOffsets[i + 1]`. |
 | `properties` | An array: the properties of each cluster, with `map` and `reduce`. |
+| `groups` | An array: the group of each cluster, that of its largest member, with `group`. |
+| `memberGroups` | An array: the group of each of `memberCells`, with `group` (views only). |
 
-### `index.clusterView(bounds, zoom, radius = 40)`
+`index.groups` lists the groups, in the order they first come in the input (`null` without `group`).
+
+### `index.clusterView(bounds, zoom, radius = 40, { separation })`
 
 Clusters what a flat (Web Mercator) map shows. `bounds` is `[west, south, east, north]` in degrees, like GeoJSON and
 supercluster, or `[[west, south], [east, north]]` like MapLibre's `getBounds().toArray()`. It can cross the antimeridian
 (`west > east`, or longitudes beyond 180). `zoom` is for 512-pixel tiles, like MapLibre's: subtract 1 for Leaflet.
 
-From the largest to the smallest, each cluster absorbs those within `radius` pixels. Clusters are returned in that
+From the largest to the smallest, each cluster absorbs those within `radius` pixels, or `radius / separation` for
+those of another group (`separation` is a number >= 1, Infinity by default: never). Clusters are returned in that
 order, if their center is in `bounds`.
 
-### `index.clusterGlobeView({ lat, lng, zoom, width, height, radius, renderer, fov })`
+### `index.clusterGlobeView({ lat, lng, zoom, width, height, radius, renderer, fov, separation })`
 
 Clusters what a globe map shows, looking straight down at `lat`, `lng`, at the renderer's `zoom` (512-pixel tiles), on a
 map of `width` × `height` CSS pixels. The merge distance, `radius` pixels (default 40), is exact at the center of the
@@ -246,14 +270,15 @@ map; towards the horizon, the same distance looks shorter.
 The result also has `viewRadius` and `mergeRadius`: the angles, in degrees, from the center of the map to its corners,
 and of the merge distance. Tilt and rotation are not taken into account.
 
-### `index.clusterGlobe(lat, lng, viewRadius, mergeRadius)`
+### `index.clusterGlobe(lat, lng, viewRadius, mergeRadius, { separation })`
 
 The same, with angles in degrees: the circle of `viewRadius` around `lat`, `lng` (180 for the whole globe), merging
 clusters within `mergeRadius` of each other along the sphere.
 
 ### `index.cluster(res)`
 
-Groups the points or cells by their H3 cell at resolution `res`, in ascending cell order.
+Groups the points or cells by their H3 cell at resolution `res`, in ascending cell order; with `group`, by group and
+cell, in group then cell order.
 
 ### `index.leaves(clusters, i, limit = 10, offset = 0)`
 
@@ -282,10 +307,11 @@ returns the dimension:
 - `filterAll()`: removes the filter.
 - `dispose()`: removes the filter and frees the dimension.
 
-### `index.members(cell)`
+### `index.members(cell, group)`
 
 Positions, in the input, of the points or cells inside `cell` (a hex string or a bigint): a cluster's cell, or one of
-its `memberCells`, to list what a cluster contains.
+its `memberCells`, to list what a cluster contains. With groups, those of `group` only, if given: that of the cell in
+`memberGroups`.
 
 ### `packCircles(counts, { size, minRadius })`
 
@@ -329,6 +355,10 @@ pass over the blocks: 250 for a million points. Properties are reduced by blocks
 blocks of the points that changed are reduced again. A range filter sorts its values once, then a change of its
 bounds finds the points between the old and new ones by binary search.
 
+**Groups.** With groups, the index is sorted by group, then by cell: each group is a range of its own, sorted like
+the whole index, and a view goes through each one. A cell on a border is then one candidate per group, at the mean of
+that group's points, and the merge compares the distance between groups with the radius divided by `separation`.
+
 **A view.** The index keeps the cells in and around the view, skipping the others by base cell and then by digit. It
 groups them by cells about one resolution smaller than the merge radius: on flat maps, finer towards the poles, where
 Mercator stretches the map. Then, from the largest to the smallest, each group absorbs those within the merge radius:
@@ -357,6 +387,9 @@ Filters on 1M points (`npm run bench:filter`), with magnitudes like earthquakes'
 `filterRange` takes 0.15 s, as it sorts the values; then a step of 0.1 of the magnitude takes about 6 ms, 7 ms with
 properties, at most 20–40 ms for the steps that change a fifth of the points. `filterFunction` takes 30–60 ms. Views
 of fewer points are faster: those of the 1% of points of magnitude 4 or more take 0.4 to 3 ms instead of 4 to 7 ms.
+
+Groups on 1M points in 200 groups (`npm run bench:group`): the same build time, and views within 0.5 ms of those
+without groups, whatever the separation.
 
 `cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
 `cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.9 µs per point, like `h3-js`.

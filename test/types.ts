@@ -103,3 +103,20 @@ const dots = packFeatures(flatView, (i) => flatView.properties[i].cats, { iconRa
 dots[0].properties.iconOffset satisfies [number, number];
 // @ts-expect-error: counts come from a function of the cluster
 packFeatures(flatView, [1, 2]);
+
+// Groups and separation.
+const countries = ['FR', 'BE'];
+const grouped = ClusterIndex.fromLatLngs([48.85, 2.35, 50.85, 4.35], { group: (i) => countries[i], map: (i) => ({ n: i }), reduce: (acc, p) => void (acc.n += p.n) });
+const apart = grouped.clusterView([-10, 45, 10, 52], 4, 60, { separation: 3 });
+apart.groups satisfies unknown[] | undefined;
+apart.memberGroups satisfies unknown[] | undefined;
+apart.properties[0].n satisfies number;
+grouped.clusterGlobe(0, 0, 180, 5, { separation: Infinity });
+grouped.clusterGlobeView({ lat: 0, lng: 0, zoom: 1, width: 1, height: 1, separation: 2 });
+grouped.members(cell, 'FR') satisfies Uint32Array;
+grouped.groups satisfies unknown[] | null;
+// @ts-expect-error: separation is in an object
+grouped.clusterView([-10, 45, 10, 52], 4, 60, 3);
+ClusterIndex.fromGeoJSON<{ country: string }>([], { group: (properties) => properties.country });
+// @ts-expect-error: a GeoJSON group takes the properties first
+ClusterIndex.fromGeoJSON<{ country: string }>([], { group: (i: number) => i });

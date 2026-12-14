@@ -348,7 +348,7 @@ trigonometry. Latitude comes from `atan2(z, hypot(x, y))`, precise close to the 
 
 **Points to cells.** The reverse: the point goes to the nearest face, then to the face's tangent plane in the same
 direction, and to the hex grid of the resolution there. The digits come from the hex's position in each of its
-parents, up to the base cell, 4 at a time: two resolutions down multiply its coordinates by exactly 7, so 4 digits depend
+parents, up to the base cell, 4 at a time: two resolutions down scale its coordinates by exactly 7, so 4 digits depend
 only on the hex's coordinates modulo 49, read from a table. Each point costs four `sin` and `cos`, then integer
 arithmetic.
 

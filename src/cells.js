@@ -114,51 +114,13 @@ function upAperture7(ccw) {
 }
 
 // Position of a cell in closed form. The walk down the digits is linear: each
-// digit adds its unit vector (its bits are i, j, k), scaled and rotated by the
-// steps below it, and normalizing only removes (1, 1, 1) multiples. So the
-// position at `res` is the base cell's, at `res`, plus a sum over the digits,
-// which `decode` reads 3 at a time from tables. Unused digits add nothing.
-
-/** Into `i`, `j`, `k`: what digit `d` at res `r` alone adds to the IJK at res `n`. */
-function digitAt(n, r, d) {
-  i = (d >> 2) & 1;
-  j = (d >> 1) & 1;
-  k = d & 1;
-  for (let s = r + 1; s <= n; s++) downAperture7(s % 2 === 1);
-}
-
-/**
- * CHUNK[3 * (512 * (5 * n + g) + v)]: IJK at res `n` of digits 3g + 1 to
- * 3g + 3 when they read `v` (the first digit in the high bits). Digits past
- * `n`, and invalid 7s, add nothing. Built for each `n` when first used
- * (`BUILT`): all of it takes about 4 ms.
- */
-const CHUNK = new Int32Array(16 * 5 * 512 * 3);
-const BUILT = new Uint8Array(16);
-function buildChunks(n) {
-  BUILT[n] = 1;
-  const unit = new Int32Array(16 * 8 * 3);
-  for (let r = 1; r <= n; r++) {
-    for (let d = 1; d < 7; d++) {
-      digitAt(n, r, d);
-      unit.set([i, j, k], 3 * (8 * r + d));
-    }
-  }
-  // Digit 0, digits past `n` and 7s are 0 in `unit`.
-  for (let g = 0; g < 5; g++) {
-    let o = 3 * 512 * (5 * n + g);
-    const r = 3 * (8 * (3 * g + 1));
-    for (let a = r; a < r + 24; a += 3) {
-      for (let b = r + 24; b < r + 48; b += 3) {
-        for (let c = r + 48; c < r + 72; c += 3) {
-          CHUNK[o++] = unit[a] + unit[b] + unit[c];
-          CHUNK[o++] = unit[a + 1] + unit[b + 1] + unit[c + 1];
-          CHUNK[o++] = unit[a + 2] + unit[b + 2] + unit[c + 2];
-        }
-      }
-    }
-  }
-}
+// digit adds its unit vector (its bits are i, j, k), times the steps below it,
+// and normalizing only removes (1, 1, 1) multiples. The counterclockwise and
+// clockwise steps commute and multiply to 7 I, plus a (1, 1, 1) multiple (see
+// the note on STEPS). So a digit n steps above `res` adds 7^⌊n / 2⌋ times its
+// unit vector, times one more step, of the parity of `res`, when n is odd:
+// two sums in base 7, one per parity of n, and one step. In a, b = i - k,
+// j - k, unused digits (7) add nothing.
 
 /** HOME[3 * (122 * n + base)]: the base cell's IJK at res `n`. */
 const HOME = new Int32Array(16 * 122 * 3);
@@ -221,9 +183,9 @@ export function parse(hi, lo, at) {
  * `out[o]`. Returns its resolution.
  *
  * It checks the cell like `parse`, but does not fill `digits` and `path`.
- * Its position is in closed form, from `CHUNK` and `HOME`, and the steps of
- * `downAperture7`, `upAperture7` and `normalize` are inlined on local
- * variables: see the note on the decoding state.
+ * Its position is in closed form, from two sums in base 7 and `HOME`, and
+ * the steps of `downAperture7`, `upAperture7` and `normalize` are inlined on
+ * local variables: see the note on the decoding state.
  */
 export function decode(hi, lo, at, out, o) {
   if (hi >>> 27 !== 1 || (hi >>> 24) & 7) throw new TypeError(`cells[${at}] is not an H3 cell`);
@@ -247,13 +209,42 @@ export function decode(hi, lo, at, out, o) {
   ) {
     throw new TypeError(`cells[${at}] is not an H3 cell`);
   }
-  if (BUILT[res] === 0) buildChunks(res);
-  let t = 1536 * row;
-  let i = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
-  t++;
-  let j = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
-  t++;
-  let k = CHUNK[t + 3 * c0] + CHUNK[t + 1536 + 3 * c1] + CHUNK[t + 3072 + 3 * c2] + CHUNK[t + 4608 + 3 * c3] + CHUNK[t + 6144 + 3 * c4];
+  // Two sums in base 7, in a, b: `ea`, `eb` for the digits an even number of
+  // steps above `res`, `oa`, `ob` for the others. Two digits at a time, one
+  // into each, so that they do not wait on each other.
+  const top = (c0 << 18) | (c1 << 9) | c2; // digits 1 to 9
+  const bottom = (c3 << 9) | c4; // digits 10 to 15
+  let ea = 0;
+  let eb = 0;
+  let oa = 0;
+  let ob = 0;
+  let r = 1;
+  if ((res & 1) === 1) {
+    const d = top >>> 24;
+    ea = ((d >> 2) & 1) - (d & 1);
+    eb = ((d >> 1) & 1) - (d & 1);
+    r = 2;
+  }
+  for (; r < res; r += 2) {
+    const d = r < 10 ? (top >>> (27 - 3 * r)) & 7 : (bottom >>> (45 - 3 * r)) & 7;
+    const e = r < 9 ? (top >>> (24 - 3 * r)) & 7 : (bottom >>> (42 - 3 * r)) & 7;
+    oa = 7 * oa + ((d >> 2) & 1) - (d & 1);
+    ob = 7 * ob + ((d >> 1) & 1) - (d & 1);
+    ea = 7 * ea + ((e >> 2) & 1) - (e & 1);
+    eb = 7 * eb + ((e >> 1) & 1) - (e & 1);
+  }
+  // The odd sum takes one more step: counterclockwise at a Class III resolution.
+  let i;
+  let j;
+  if ((res & 1) === 1) {
+    i = ea + 2 * oa + ob;
+    j = eb + 3 * ob - oa;
+  } else {
+    i = ea + 3 * oa - ob;
+    j = eb + oa + 2 * ob;
+  }
+  let k = 0;
+  let t;
   const pentagon = IS_PENTAGON[base] === 1;
   let first = 0;
   if (pentagon) {

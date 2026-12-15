@@ -42,6 +42,7 @@
   "scripts": {
     "test": "node test/cells.mjs && node test/pack.mjs && node test/views.mjs && tsc -p test",
     "bench": "node bench/views.mjs",
+    "bench:cells": "node bench/cells.mjs",
     "bench:cluster": "node bench/cluster.mjs",
     "bench:filter": "node bench/filter.mjs",
     "bench:group": "node bench/group.mjs",

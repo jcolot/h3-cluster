@@ -397,10 +397,27 @@ of fewer points are faster: those of the 1% of points of magnitude 4 or more tak
 Groups on 1M points in 200 groups (`npm run bench:group`): the same build time, and views within 0.5 ms of those
 without groups, whatever the separation.
 
-`cluster(cells, res)` on 1M cells (`npm run bench:cluster`): 0.3 to 1 s, 1.5 to 3 times faster than `h3-js`
-`cellToParent` and `cellToLatLng` per cell. `latLngToCell` takes about 0.6 µs per point, 1.2 times faster than
-`h3-js` at res 5 and 2 times at res 15; half of it is the hex string, and the index, which keeps cells as numbers,
-encodes points in 0.25 to 0.3 µs.
+### Compared with h3-js
+
+One call per point or cell, on 200,000 random points, against `h3-js` 4.5.0 (`npm run bench:cells`), in µs per call:
+
+| | h3-cluster | h3-js | |
+| --- | --- | --- | --- |
+| `latLngToCell`, res 0 | 0.34 | 0.42 | 1.2 times faster |
+| `latLngToCell`, res 5 | 0.44 | 0.73 | 1.7 times faster |
+| `latLngToCell`, res 9 | 0.48 | 1.03 | 2.1 times faster |
+| `latLngToCell`, res 15 | 0.49 | 1.38 | 2.8 times faster |
+| `cellToLatLng`, res 0 | 0.28 | 0.29 | same |
+| `cellToLatLng`, res 5 | 0.33 | 0.49 | 1.5 times faster |
+| `cellToLatLng`, res 9 | 0.35 | 0.60 | 1.7 times faster |
+| `cellToLatLng`, res 15 | 0.37 | 0.75 | 2 times faster |
+
+About a quarter of the time of `latLngToCell` is the hex string: without it, as in the index, which keeps cells as
+numbers, a point takes 0.26 µs at res 0 to 0.37 µs at res 15.
+
+`cluster(cells, res)` on 1M cells (`npm run bench:cluster`), against `cellToParent` and `cellToLatLng` per cell: about
+0.13 s instead of 1.2 s into 24,000 clusters, and 0.8 to 1 s instead of 1.6 to 1.9 s into 860,000. There, `cluster` reads
+a `BigUint64Array`, and `h3-js` hex strings.
 
 ## Accuracy
 

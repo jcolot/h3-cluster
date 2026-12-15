@@ -590,10 +590,17 @@ export function unitVector(lat, lng, out) {
   out[2] = Math.sin(la);
 }
 
-/** The cell, as a hex string, from its key and resolution. */
+/**
+ * The cell, as a hex string, from its key and resolution. The low 32 bits go
+ * in two halves: from 2³¹, V8 keeps a number as floating point, and its
+ * `toString(16)` takes up to 0.4 µs, not 0.05.
+ */
 function cellString(key, res) {
   const hi = Math.floor(key / 2 ** 32);
-  return (0x08000000 + res * 2 ** 20 + hi).toString(16) + (key - hi * 2 ** 32).toString(16).padStart(8, '0');
+  const lo = key - hi * 2 ** 32;
+  const top = (0x08000000 + res * 2 ** 20 + hi).toString(16);
+  // 0x10000 + a half is 5 digits, so it keeps its leading zeros.
+  return top + (0x10000 + (lo >>> 16)).toString(16).slice(1) + (0x10000 + (lo & 0xffff)).toString(16).slice(1);
 }
 
 /**
